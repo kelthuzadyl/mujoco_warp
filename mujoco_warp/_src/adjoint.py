@@ -17,7 +17,7 @@
 This module uses implicit differentiation, auto-differentiation, and custom analytic
 derivatives to compute analytic gradients. For the stationarity residual r(qacc, theta) = 0,
 reverse mode solves H * lam = adj_qacc and accumulates adj_theta = -(dr/dtheta)^T * lam.
-Models using IntegratorType.DISCRETE with stock 3D flexes dispatch to flex_adjoint.
+Models using IntegratorType.DISCRETE with stock 1D and 3D flexes dispatch to flex_adjoint.
 """
 
 import contextlib
@@ -254,7 +254,7 @@ def _assert_step_supported(m: Model):
   if m.opt.noslip_iterations > 0:
     raise NotImplementedError("adjoint.step_backward does not support the noslip solver")
   if m.opt.integrator not in (IntegratorType.EULER, IntegratorType.IMPLICITFAST):
-    raise NotImplementedError("adjoint.step_backward supports Euler and implicitfast (and discrete for stock 3D flexes)")
+    raise NotImplementedError("adjoint.step_backward supports Euler and implicitfast (and discrete for stock 1D and 3D flexes)")
   if m.nflex:
     raise NotImplementedError("adjoint.step_backward does not support flex contacts")
   if m.opt.cone not in (ConeType.ELLIPTIC, ConeType.PYRAMIDAL):
@@ -557,6 +557,7 @@ _STEP_IN_FIELDS = (
   "qpos",
   "qvel",
   "act",
+  "plastic",
 )
 _STEP_OUT_FIELDS = (
   "qpos",
@@ -564,6 +565,7 @@ _STEP_OUT_FIELDS = (
   "qacc",
   "act",
   "act_dot",
+  "plastic",
 )
 # Supported differentiable mjSTATE_USER inputs, including copies to the output Data.
 _STEP_USER_FIELDS = (
@@ -593,6 +595,7 @@ _STEP_MODEL_FIELDS = (
   "geom_friction",
   "pair_friction",
   "flex_stiffness",
+  "flex_bending",
   "flex_damping",
   "flexedge_length0",
 )
@@ -879,8 +882,9 @@ def enable_grad() -> None:
   Declared Data inputs and outputs receive gradient buffers automatically; Model parameters
   remain opt-in via requires_grad.
   Euler and implicitfast support rigid-body models; IntegratorType.DISCRETE dispatches to
-  flex_adjoint for stock 3D flexes with parameter gradients on flex_stiffness, flex_damping,
-  flexedge_length0, eq_solref, and eq_solimp.
+  flex_adjoint for stock 1D and 3D flexes (including plastic reference-frame state) with parameter
+  gradients on flex_stiffness, flex_bending, flex_damping, flexedge_length0, eq_solref, and
+  eq_solimp.
   Kinematic output gradients support site_xpos, xpos, and xquat. Step computes these
   before integration; call fwd_kinematics on the output to refresh them using the updated qpos.
 

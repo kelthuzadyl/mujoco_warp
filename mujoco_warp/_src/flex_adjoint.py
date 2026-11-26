@@ -12,34 +12,80 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Analytic backward for the discrete step of stock 3D flex elasticity.
+"""Analytic backward for the discrete step of stock 1D and 3D flex elasticity.
 
 The discrete step with optional flex edge equalities (EqType.FLEX) solves, per world,
 
-  A(q) a - b(q, v) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v'
+  A(q, p) a - b(q, v, p) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v'
+  p' = T(q, p)
 
-with the effective metric A = M + h^2 K(q) + h d D_f(q) and b = f_spring(q) + f_damper(q, v)
-+ qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
-the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
-edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
-symmetric adjoint system H lam = adj_a in _solve_adjoint_system (using the forward's solver:
-matrix-free PCG/CG or Newton Cholesky) and accumulates
-adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) in _accumulate_flex_vjp by
-differentiating one scalar per 3D element and per active edge equality. For 3D stretch, H is not
-the force Jacobian: the default law clamps the tension in H only, and 3D stable Neo-Hookean (SNH)
-elements project H to the PSD cone.
+with the effective metric A = M + h^2 K(q, p) + h d D_f(q, p) and b = f_spring(q, p)
++ f_damper(q, v, p) + qfrc_applied + J_body^T xfrc_applied + const - h K(q, p) v, where d is
+flex_damping, (K, D_f) are the cached stretch/bending/torsion Hessians (passive.flex_hessian,
+passive.rod_stencil, passive._eval_rod_chains, derivative._eff_rod_*), (J, f) are the regularized
+edge equality forces of constraint.make_constraint / regularize_constraint, and p = d.plastic
+holds the time-parallel per-edge reference directors (t_e, u_e) and unwrapped reference twist
+angles dpsi_h updated by forward._next_rod_twist for open 1D DER chains.
 
-Only models whose every moving DOF belongs to a rooted 3-slider body are admitted, so the mass
-matrix, gravity and vertex/body translational Jacobians do not depend on qpos.
+The reverse solves the symmetric adjoint system H lam = adj_a in _solve_adjoint_system (using the
+forward's solver: matrix-free PCG/CG or Newton Cholesky) and accumulates
+adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) + adj_p'^T (dT/dtheta) in
+_accumulate_flex_vjp by differentiating one scalar per 3D element, per 1D rod hinge, and per
+active edge equality:
+
+  - 3D tetrahedral solids (_flex3d_phi_default, _flex3d_phi_snh): H is not the force Jacobian —
+    the default law clamps negative edge tension in H only, and 3D stable Neo-Hookean (SNH)
+    elements project H to the PSD cone (differentiated via Daleckii-Krein on the analytic
+    isotropic eigensystem).
+  - 1D non-chain rods (_flex1d_centerline_phi, flex_rod_is_chain == False): 10-float rod_stencil
+    records cover single hinges (v3 < 0, e.g. branched meshes; E = 0.5 k |kb|^2 straight or
+    0.5 k (|kb| - kb0)^2 curved with smoothed s = sqrt(|kb|^2 + eps^2) and PSD-clamped Wk) and
+    hinge pairs (v3 >= 0, e.g. closed rings; radial bending 0.5 w0 (ra - r0a)^2
+    + 0.5 w1 (rb - r0b)^2 plus dihedral torsion 0.5 kt |R(dphi0) na - nb|^2 with
+    (tc, ts) = (cos dphi0, sin dphi0)).
+  - 1D open DER rod chains (flex_rod_is_chain == True): per-hinge energies are anisotropic bending
+    0.5 sum_{s in {0,1}} [k1 (w1_s - w1_0)^2 + k2 (w2_s - w2_0)^2] on material directors
+    (m1_s, m2_s) = R(theta_s) (u_s, t_s x u_s) and twist kt (theta_1 - theta_0 + dpsi_h)^2, plus
+    bending and frame-indifferent torsional Rayleigh damping. The VJP splits into three blocks:
+    1. _flex1d_chain_replay caches per-edge (t_e, u_e, tp_e, l_e, mode, anchored), chain flags
+       (eval_chain_ok, ref_chain_ok, chain_has_ktheta), and the 2*pi unwrap shift hinge_dpsi_shift.
+    2. _flex1d_chain_phi differentiates one scalar per hinge via Warp AD across bending (g_kb,
+       Wk, Wd), material-frame twist spring (-grad), edge holonomy/transport forces (ge),
+       twist-angle bending stiffness (ktheta), torsional coupling shift/metric (2 kt), torsional
+       Rayleigh damping, vertex j_psi metric, and the unwrapped dpsi_h cotangent from d_out.plastic
+       (or falls back to single-hinge rod_stencil when eval_chain_ok is False).
+    3. _flex1d_chain_director_vjp adds d_out.plastic (t_e, u_e) cotangents onto (adj_edge_t,
+       adj_edge_u) (or copies d_out.plastic.grad unchanged into d.plastic.grad when ref_chain_ok
+       is False) and sweeps backwards e = nedge - 1 .. 0 through the 5 edge transport modes:
+         mode 0 (static root/tail clamp): cotangents flow to t_e (vertex positions) only;
+         mode 1 (d.plastic time-parallel anchor): cotangents flow to t_e and d.plastic.grad
+           (with adj_edge_tp added to the anchored t_s slot);
+         mode 2 (spatial transport from edge e - 1): cotangents flow to t_e and edge e - 1;
+         mode 3 (qpos0 reference root transport): cotangents flow to t_e only;
+         mode 4 (antipodal math.orthogonals fallback): cotangents flow to t_e via
+           _adj_orthogonals_u.
+
+Per open DER chain flex f (starting at padr = flex_plasticadr[f]), d.plastic stores
+6 * nedge + nhinge floats: [padr + 6*e : +3] = t_e, [padr + 6*e + 3 : +6] = u_e, and
+[padr + 6*nedge + h] = unwrapped reference twist dpsi_h.
+
+Only models whose every moving DOF belongs to either a rooted 3-slider flex vertex body or a
+rooted 1-DOF HINGE twist body of an open 1D DER rod chain (with static clamped ends) are
+admitted, so the mass matrix, gravity and body/vertex translational/twist-axis Jacobians do not
+depend on qpos.
 
 Limits:
-  - The 3D tension clamp, 3D PSD projection, and 3D default-law explicit damper gate
-    (passive._flex_elasticity applies the explicit damper force only when
-    kD = flex_damping / timestep > 0, unlike MuJoCo C which has no kD > 0 gate) make the step map
-    piecewise smooth. The reverse differentiates the exact branch the forward takes at the
-    evaluation point: on a boundary (including rest states and flex_damping == 0 for a 3D default
-    flex compiled with edge Jacobians, where kD > 0 is False), it returns the one-sided derivative
-    of the taken branch.
+  - Piecewise-smooth clamps and forward gates make the step map piecewise smooth: the 3D tension
+    clamp, 3D SNH PSD projection, 3D default-law explicit damper gate (passive._flex_elasticity
+    applies the explicit damper force only when kD = flex_damping / timestep > 0, unlike MuJoCo C
+    which has no kD > 0 gate), 1D curved-rod PSD clamp, 1D DER ktheta max(0, .), 1D dpsi 2*pi
+    unwrapping, and the 1D DER torsional metric / vertex j_psi gates (derivative._eff_*_rod_twist,
+    solver._add_rod_twist_metric_dense, passive._flex_rod_mul, and derivative._eff_flex_rod_stiff
+    drop those metric terms when flex_damping <= -timestep so h^2 + h*d <= 0, while the velocity
+    shift has no such gate). The reverse differentiates the exact branch the forward takes at the
+    evaluation point: on a boundary (including rest states, flex_damping == 0 for a 3D default
+    flex compiled with edge Jacobians, and flex_damping == -timestep for a 1D DER chain), it
+    returns the one-sided derivative of the taken branch.
   - The position derivative of the SNH projection uses the analytic eigensystem of
     passive.snh_project, which is exact for an isotropic element metric only. Anisotropic SNH
     models and non-finite SNH metrics are rejected, as are flexes mixing the two laws: when
@@ -47,11 +93,14 @@ Limits:
     on an SNH model (not during CUDA graph capture or replay). In-place edits of a
     flex_stiffness that is not differentiated, or on a model compiled without SNH elements, are
     not re-checked.
-  - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits
-    or gravity compensation written in place after the first recorded step are not re-checked and
-    give wrong gradients. Replace the array (or the Model) instead.
+  - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits,
+    gravity compensation, or twist-hinge jnt_pos / body_ipos written in place after the first
+    recorded step are not re-checked and give wrong gradients. Replace the array (or the Model)
+    instead.
   - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
-    respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
+    respective tolerances, so gradients degrade with the stiffness to mass ratio like the step
+    does. In particular, CG with EqType.FLEX on 1D rods achieves ~1e-3 parameter gradient accuracy
+    (vs ~1e-5 to 1e-4 under Newton Cholesky).
   - Per-step flex adjoint scratch buffers are allocated inline rather than preallocated on
     BackwardContext.
 """
@@ -67,14 +116,17 @@ from mujoco_warp._src import adjoint_util
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import forward_adjoint
+from mujoco_warp._src import math
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
+from mujoco_warp._src import support
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import H_ONE_TILE_MAX
 from mujoco_warp._src.types import MJ_MAXIMP
 from mujoco_warp._src.types import MJ_MINIMP
 from mujoco_warp._src.types import MJ_MINVAL
+from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import BackwardContext
 from mujoco_warp._src.types import Data
 from mujoco_warp._src.types import DeterminismType
@@ -111,6 +163,7 @@ _SNH_ISOTROPY_TOL = 1.0e-4
 
 _PARAMETER_FIELDS = (
   "flex_stiffness",
+  "flex_bending",
   "flex_damping",
   "flexedge_length0",
   "eq_solref",
@@ -118,7 +171,7 @@ _PARAMETER_FIELDS = (
 )
 # Mirrors of adjoint._STEP_OUT_FIELDS / _STEP_USER_FIELDS / _KINEMATICS_OUT_FIELDS (avoiding an
 # import cycle with adjoint.py; pinned equal in flex_adjoint_test.py).
-_STEP_OUT_FIELDS = ("qpos", "qvel", "qacc", "act", "act_dot")
+_STEP_OUT_FIELDS = ("qpos", "qvel", "qacc", "act", "act_dot", "plastic")
 _USER_FIELDS = ("ctrl", "qfrc_applied", "xfrc_applied", "mocap_pos", "mocap_quat")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
 _UNSUPPORTED_USER_FIELDS = ("ctrl", "mocap_pos", "mocap_quat")
@@ -1047,6 +1100,1019 @@ def _flex_eq_phi(
   phi_out[worldid, eqflexid, edgeid] = -j_lam * D * (j_acc - aref)
 
 
+@wp.func
+def _rod_hinge_diff(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> tuple[bool, wp.vec3, wp.mat33, wp.mat33]:
+  """Branch- and sqrt-safe passive._rod_hinge for Warp AD."""
+  e0 = xv - xa
+  e1 = xb - xv
+  l0_sq = wp.dot(e0, e0)
+  l1_sq = wp.dot(e1, e1)
+  if l0_sq < MJ_MINVAL * MJ_MINVAL or l1_sq < MJ_MINVAL * MJ_MINVAL:
+    return False, wp.vec3(0.0), wp.mat33(0.0), wp.mat33(0.0)
+  l0 = adjoint_util.safe_sqrt(l0_sq)
+  l1 = adjoint_util.safe_sqrt(l1_sq)
+  denom = l0 * l1 + wp.dot(e0, e1)
+  if denom < MJ_MINVAL:
+    return False, wp.vec3(0.0), wp.mat33(0.0), wp.mat33(0.0)
+  inv_denom = 1.0 / denom
+  kb = (2.0 * inv_denom) * wp.cross(e0, e1)
+  g0 = (l1 / l0) * e0 + e1
+  g1 = (l0 / l1) * e1 + e0
+  A0 = inv_denom * (-2.0 * wp.skew(e1) - wp.outer(kb, g0))
+  A1 = inv_denom * (2.0 * wp.skew(e0) - wp.outer(kb, g1))
+  return True, kb, A0, A1
+
+
+@wp.func
+def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3, wp.mat33, wp.mat33]:
+  """Branch-safe passive._rod_hinge_weights avoiding 0/0 gradients at kb == 0 or kb0 == 0."""
+  r2 = wp.dot(kb, kb)
+  I3 = wp.identity(n=3, dtype=float)
+  Wd = (2.0 * k) * I3
+  nn = wp.mat33(0.0)
+  r = float(0.0)
+  has_r = r2 >= MJ_MINVAL * MJ_MINVAL
+  if has_r:
+    r = adjoint_util.safe_sqrt(r2)
+    n = kb / r
+    nn = wp.outer(n, n)
+    Wd = (2.0 * k) * nn
+
+  if kb0 == 0.0:
+    return (2.0 * k) * kb, (2.0 * k) * I3, Wd
+
+  e2 = wp.static(passive._ROD_SMOOTH * passive._ROD_SMOOTH)
+  gam = wp.static((1.0 + passive._ROD_SMOOTH * passive._ROD_SMOOTH) ** 0.5)
+  c = r / kb0
+  rho2 = c * c + e2
+  rho = adjoint_util.safe_sqrt(rho2)
+  s = 1.0 - gam / rho
+  g = (2.0 * k * s) * kb
+
+  Wk = wp.mat33(0.0)
+  if has_r:
+    tang = wp.max(0.0, s)
+    rad = wp.max(0.0, 1.0 - gam * e2 / (rho * rho2))
+    Wk = (2.0 * k) * (tang * (I3 - nn) + rad * nn)
+  return g, Wk, Wd
+
+
+@wp.func
+def _orthogonals_diff(a: wp.vec3) -> tuple[wp.vec3, wp.vec3]:
+  """Differentiable math.orthogonals for a unit tangent vector a."""
+  ref = wp.vec3(0.0, 1.0, 0.0)
+  if not (-0.5 < a[1] and a[1] < 0.5):
+    ref = wp.vec3(0.0, 0.0, 1.0)
+  b_raw = ref - a * wp.dot(a, ref)
+  b = b_raw / adjoint_util.safe_sqrt(wp.dot(b_raw, b_raw))
+  c = wp.cross(a, b)
+  return b, c
+
+
+@wp.func
+def _rod_pair_diff(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3) -> tuple[bool, wp.vec4, mat43, mat43, mat43, mat43]:
+  """Differentiable passive._rod_pair using branch- and sqrt-safe helpers."""
+  oka, kba, A0, A1 = _rod_hinge_diff(x0, x1, x2)
+  okb, kbb, B0, B1 = _rod_hinge_diff(x1, x2, x3)
+  edge = x2 - x1
+  ledge_sq = wp.dot(edge, edge)
+  if not oka or not okb or ledge_sq < MJ_MINVAL * MJ_MINVAL:
+    return False, wp.vec4(0.0), mat43(), mat43(), mat43(), mat43()
+
+  ledge = adjoint_util.safe_sqrt(ledge_sq)
+  u, v = _orthogonals_diff(edge / ledge)
+  om = wp.vec4(wp.dot(kba, u), wp.dot(kba, v), wp.dot(kbb, u), wp.dot(kbb, v))
+
+  ua0 = wp.transpose(A0) * u
+  va0 = wp.transpose(A0) * v
+  ua1 = wp.transpose(A1) * u
+  va1 = wp.transpose(A1) * v
+  ub0 = wp.transpose(B0) * u
+  vb0 = wp.transpose(B0) * v
+  ub1 = wp.transpose(B1) * u
+  vb1 = wp.transpose(B1) * v
+  z3 = wp.vec3(0.0)
+
+  J0 = _rows4(-ua0, -va0, z3, z3)
+  J1 = _rows4(ua0 - ua1, va0 - va1, -ub0, -vb0)
+  J2 = _rows4(ua1, va1, ub0 - ub1, vb0 - vb1)
+  J3 = _rows4(z3, z3, ub1, vb1)
+  return True, om, J0, J1, J2, J3
+
+
+@wp.func
+def _rod_pair_weights_diff(
+  om: wp.vec4, w0: float, w1: float, r0a: float, r0b: float, tc: float, ts: float
+) -> tuple[wp.vec4, wp.mat44, wp.mat44]:
+  """Branch-safe passive._rod_pair_weights avoiding wp.where 0/0 gradients."""
+  kt2 = tc * tc + ts * ts
+  kt = adjoint_util.safe_sqrt(kt2) if kt2 > 0.0 else 0.0
+  if w0 <= 0.0 and w1 <= 0.0 and kt <= 0.0:
+    return wp.vec4(0.0), wp.mat44(0.0), wp.mat44(0.0)
+
+  e2 = wp.static(passive._ROD_SMOOTH * passive._ROD_SMOOTH)
+  gam = wp.static((1.0 + passive._ROD_SMOOTH * passive._ROD_SMOOTH) ** 0.5)
+  eps_root = wp.static(passive._ROD_SMOOTH)
+
+  ra2 = om[0] * om[0] + om[1] * om[1]
+  has_ra = ra2 >= MJ_MINVAL * MJ_MINVAL
+  ra = float(0.0)
+  na0 = float(0.0)
+  na1 = float(0.0)
+  if has_ra:
+    ra = adjoint_util.safe_sqrt(ra2)
+    na0 = om[0] / ra
+    na1 = om[1] / ra
+  ca = float(0.0)
+  rho2a = e2
+  rhoa = eps_root
+  sa = float(1.0)
+  alpa = float(0.0)
+  if r0a > 0.0:
+    ca = ra / r0a
+    rho2a = ca * ca + e2
+    rhoa = adjoint_util.safe_sqrt(rho2a)
+    sa = 1.0 - gam / rhoa
+    alpa = gam / (rhoa * r0a)
+
+  rb2 = om[2] * om[2] + om[3] * om[3]
+  has_rb = rb2 >= MJ_MINVAL * MJ_MINVAL
+  rb = float(0.0)
+  nb0 = float(0.0)
+  nb1 = float(0.0)
+  if has_rb:
+    rb = adjoint_util.safe_sqrt(rb2)
+    nb0 = om[2] / rb
+    nb1 = om[3] / rb
+  cb = float(0.0)
+  rho2b = e2
+  rhob = eps_root
+  sb = float(1.0)
+  alpb = float(0.0)
+  if r0b > 0.0:
+    cb = rb / r0b
+    rho2b = cb * cb + e2
+    rhob = adjoint_util.safe_sqrt(rho2b)
+    sb = 1.0 - gam / rhob
+    alpb = gam / (rhob * r0b)
+
+  nta0 = alpa * om[0]
+  nta1 = alpa * om[1]
+  ntb0 = alpb * om[2]
+  ntb1 = alpb * om[3]
+
+  rad_ma = float(1.0)
+  na_perp0 = float(1.0)
+  na_perp1 = float(1.0)
+  if has_ra:
+    rad_ma = e2 / rho2a
+    na_perp0 = na1 * na1
+    na_perp1 = na0 * na0
+  Ma00 = alpa * (na_perp0 + rad_ma * na0 * na0)
+  Ma01 = alpa * (rad_ma - 1.0) * na0 * na1
+  Ma11 = alpa * (na_perp1 + rad_ma * na1 * na1)
+
+  rad_mb = float(1.0)
+  nb_perp0 = float(1.0)
+  nb_perp1 = float(1.0)
+  if has_rb:
+    rad_mb = e2 / rho2b
+    nb_perp0 = nb1 * nb1
+    nb_perp1 = nb0 * nb0
+  Mb00 = alpb * (nb_perp0 + rad_mb * nb0 * nb0)
+  Mb01 = alpb * (rad_mb - 1.0) * nb0 * nb1
+  Mb11 = alpb * (nb_perp1 + rad_mb * nb1 * nb1)
+
+  tba0 = tc * ntb0 + ts * ntb1
+  tba1 = -ts * ntb0 + tc * ntb1
+  tab0 = tc * nta0 - ts * nta1
+  tab1 = ts * nta0 + tc * nta1
+  da0 = kt * nta0 - tba0
+  da1 = kt * nta1 - tba1
+  db0 = kt * ntb0 - tab0
+  db1 = kt * ntb1 - tab1
+
+  if has_ra:
+    Mada0 = alpa * ((-na1 * tba0 + na0 * tba1) * na1 + rad_ma * (na0 * da0 + na1 * da1) * na0)
+    Mada1 = alpa * ((na1 * tba0 - na0 * tba1) * na0 + rad_ma * (na0 * da0 + na1 * da1) * na1)
+  else:
+    Mada0 = Ma00 * da0 + Ma01 * da1
+    Mada1 = Ma01 * da0 + Ma11 * da1
+
+  if has_rb:
+    Mbdb0 = alpb * ((-nb1 * tab0 + nb0 * tab1) * nb1 + rad_mb * (nb0 * db0 + nb1 * db1) * nb0)
+    Mbdb1 = alpb * ((nb1 * tab0 - nb0 * tab1) * nb0 + rad_mb * (nb0 * db0 + nb1 * db1) * nb1)
+  else:
+    Mbdb0 = Mb00 * db0 + Mb01 * db1
+    Mbdb1 = Mb01 * db0 + Mb11 * db1
+
+  g = wp.vec4(
+    2.0 * w0 * sa * om[0] + 2.0 * Mada0,
+    2.0 * w0 * sa * om[1] + 2.0 * Mada1,
+    2.0 * w1 * sb * om[2] + 2.0 * Mbdb0,
+    2.0 * w1 * sb * om[3] + 2.0 * Mbdb1,
+  )
+
+  tanga = float(1.0)
+  rada = float(1.0)
+  if r0a > 0.0:
+    tanga = wp.max(0.0, sa)
+    rada = wp.max(0.0, 1.0 - gam * e2 / (rhoa * rho2a))
+  tangb = float(1.0)
+  radb = float(1.0)
+  if r0b > 0.0:
+    tangb = wp.max(0.0, sb)
+    radb = wp.max(0.0, 1.0 - gam * e2 / (rhob * rho2b))
+
+  if r0a > 0.0 and not has_ra:
+    Wka00 = float(0.0)
+    Wka01 = float(0.0)
+    Wka11 = float(0.0)
+  else:
+    Wka00 = 2.0 * w0 * (tanga * na_perp0 + rada * na0 * na0)
+    Wka01 = 2.0 * w0 * (rada - tanga) * na0 * na1
+    Wka11 = 2.0 * w0 * (tanga * na_perp1 + rada * na1 * na1)
+
+  if r0b > 0.0 and not has_rb:
+    Wkb00 = float(0.0)
+    Wkb01 = float(0.0)
+    Wkb11 = float(0.0)
+  else:
+    Wkb00 = 2.0 * w1 * (tangb * nb_perp0 + radb * nb0 * nb0)
+    Wkb01 = 2.0 * w1 * (radb - tangb) * nb0 * nb1
+    Wkb11 = 2.0 * w1 * (tangb * nb_perp1 + radb * nb1 * nb1)
+
+  Ma2_00 = Ma00 * Ma00 + Ma01 * Ma01
+  Ma2_01 = Ma00 * Ma01 + Ma01 * Ma11
+  Ma2_11 = Ma01 * Ma01 + Ma11 * Ma11
+
+  Mb2_00 = Mb00 * Mb00 + Mb01 * Mb01
+  Mb2_01 = Mb00 * Mb01 + Mb01 * Mb11
+  Mb2_11 = Mb01 * Mb01 + Mb11 * Mb11
+
+  MaTt00 = Ma00 * tc - Ma01 * ts
+  MaTt01 = Ma00 * ts + Ma01 * tc
+  MaTt10 = Ma01 * tc - Ma11 * ts
+  MaTt11 = Ma01 * ts + Ma11 * tc
+
+  Kab00 = -2.0 * (MaTt00 * Mb00 + MaTt01 * Mb01)
+  Kab01 = -2.0 * (MaTt00 * Mb01 + MaTt01 * Mb11)
+  Kab10 = -2.0 * (MaTt10 * Mb00 + MaTt11 * Mb01)
+  Kab11 = -2.0 * (MaTt10 * Mb01 + MaTt11 * Mb11)
+
+  Wk = wp.mat44(
+    Wka00 + 2.0 * kt * Ma2_00,
+    Wka01 + 2.0 * kt * Ma2_01,
+    Kab00,
+    Kab01,
+    Wka01 + 2.0 * kt * Ma2_01,
+    Wka11 + 2.0 * kt * Ma2_11,
+    Kab10,
+    Kab11,
+    Kab00,
+    Kab10,
+    Wkb00 + 2.0 * kt * Mb2_00,
+    Wkb01 + 2.0 * kt * Mb2_01,
+    Kab01,
+    Kab11,
+    Wkb01 + 2.0 * kt * Mb2_01,
+    Wkb11 + 2.0 * kt * Mb2_11,
+  )
+
+  if not has_ra:
+    Wda00 = 2.0 * w0
+    Wda01 = float(0.0)
+    Wda11 = 2.0 * w0
+  else:
+    Wda00 = 2.0 * w0 * na0 * na0
+    Wda01 = 2.0 * w0 * na0 * na1
+    Wda11 = 2.0 * w0 * na1 * na1
+
+  if not has_rb:
+    Wdb00 = 2.0 * w1
+    Wdb01 = float(0.0)
+    Wdb11 = 2.0 * w1
+  else:
+    Wdb00 = 2.0 * w1 * nb0 * nb0
+    Wdb01 = 2.0 * w1 * nb0 * nb1
+    Wdb11 = 2.0 * w1 * nb1 * nb1
+
+  qd = wp.vec4(0.0)
+  if has_ra and has_rb and r0a > 0.0 and r0b > 0.0:
+    scla_d = alpa * (cb / rhob)
+    sclb_d = alpb * (ca / rhoa)
+    qd = wp.vec4(scla_d * na1, -scla_d * na0, -sclb_d * nb1, sclb_d * nb0)
+
+  Wd = wp.mat44(
+    Wda00,
+    Wda01,
+    0.0,
+    0.0,
+    Wda01,
+    Wda11,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    Wdb00,
+    Wdb01,
+    0.0,
+    0.0,
+    Wdb01,
+    Wdb11,
+  ) + (2.0 * kt) * wp.outer(qd, qd)
+
+  return g, Wk, Wd
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def _flex1d_centerline_phi(
+  # Model:
+  opt_timestep: wp.array[float],
+  flex_vertadr: wp.array[int],
+  flex_bending: wp.array[float],
+  flex_damping: wp.array[float],
+  flex_rigid: wp.array[bool],
+  flex_rodhinge_map: wp.array[wp.vec2i],
+  flex_rod_is_chain: wp.array[bool],
+  # In:
+  vert_pos: wp.array2d[wp.vec3],
+  vert_vel: wp.array2d[wp.vec3],
+  vert_lam: wp.array2d[wp.vec3],
+  vert_acc: wp.array2d[wp.vec3],
+  # Out:
+  phi_out: wp.array2d[float],
+):
+  """Residual contraction lam^T (b_h - A_h a) for non-chain 1D rods (single-hinge & hinge-pair)."""
+  worldid, hingeid = wp.tid()
+  mapping = flex_rodhinge_map[hingeid]
+  f = mapping[0]
+  adr = mapping[1]
+  if flex_rigid[f] or flex_rod_is_chain[f]:
+    return
+
+  h = opt_timestep[worldid % opt_timestep.shape[0]]
+  d = flex_damping[f]
+  vbase = flex_vertadr[f]
+  v0 = vbase + int(flex_bending[adr + 0])
+  v1 = vbase + int(flex_bending[adr + 1])
+  v2 = vbase + int(flex_bending[adr + 2])
+  v3_raw = int(flex_bending[adr + 3])
+
+  x0 = vert_pos[worldid, v0]
+  x1 = vert_pos[worldid, v1]
+  x2 = vert_pos[worldid, v2]
+  xv0 = vert_vel[worldid, v0]
+  xv1 = vert_vel[worldid, v1]
+  xv2 = vert_vel[worldid, v2]
+  xl0 = vert_lam[worldid, v0]
+  xl1 = vert_lam[worldid, v1]
+  xl2 = vert_lam[worldid, v2]
+  xa0 = vert_acc[worldid, v0]
+  xa1 = vert_acc[worldid, v1]
+  xa2 = vert_acc[worldid, v2]
+
+  if v3_raw < 0:
+    ok, kb, A0, A1 = _rod_hinge_diff(x0, x1, x2)
+    if not ok:
+      return
+    k = flex_bending[adr + 4]
+    kb0 = flex_bending[adr + 6]
+    g, Wk, Wd = _rod_hinge_weights_diff(kb, k, kb0)
+    u_vel = A0 * (xv1 - xv0) + A1 * (xv2 - xv1)
+    u_acc = A0 * (xa1 - xa0) + A1 * (xa2 - xa1)
+    u_lam = A0 * (xl1 - xl0) + A1 * (xl2 - xl1)
+    phi_out[worldid, hingeid] = -wp.dot(u_lam, g + (h * Wk + d * Wd) * (u_vel + h * u_acc))
+    return
+
+  v3 = vbase + v3_raw
+  x3 = vert_pos[worldid, v3]
+  ok, om, J0, J1, J2, J3 = _rod_pair_diff(x0, x1, x2, x3)
+  if not ok:
+    return
+  w0 = flex_bending[adr + 4]
+  w1 = flex_bending[adr + 5]
+  r0a = flex_bending[adr + 6]
+  r0b = flex_bending[adr + 7]
+  tc = flex_bending[adr + 8]
+  ts = flex_bending[adr + 9]
+  g4, Wk4, Wd4 = _rod_pair_weights_diff(om, w0, w1, r0a, r0b, tc, ts)
+  xv3 = vert_vel[worldid, v3]
+  xl3 = vert_lam[worldid, v3]
+  xa3 = vert_acc[worldid, v3]
+  u_vel4 = J0 * xv0 + J1 * xv1 + J2 * xv2 + J3 * xv3
+  u_acc4 = J0 * xa0 + J1 * xa1 + J2 * xa2 + J3 * xa3
+  u_lam4 = J0 * xl0 + J1 * xl1 + J2 * xl2 + J3 * xl3
+  phi_out[worldid, hingeid] = -wp.dot(u_lam4, g4 + (h * Wk4 + d * Wd4) * (u_vel4 + h * u_acc4))
+
+
+@wp.func
+def _rod_pt_diff(t_from: wp.vec3, t_to: wp.vec3, u_in: wp.vec3) -> tuple[bool, wp.vec3, wp.vec3]:
+  """Differentiable support.rod_parallel_transport using safe_sqrt."""
+  denom = 1.0 + wp.dot(t_from, t_to)
+  if denom < MJ_MINVAL:
+    return False, wp.vec3(0.0), wp.vec3(0.0)
+  u_raw = u_in - (wp.dot(t_to, u_in) / denom) * (t_from + t_to)
+  nu2 = wp.dot(u_raw, u_raw)
+  if nu2 < MJ_MINVAL * MJ_MINVAL:
+    return False, wp.vec3(0.0), wp.vec3(0.0)
+  nu = adjoint_util.safe_sqrt(nu2)
+  u_out = u_raw / nu
+  v_out = wp.cross(t_to, u_out)
+  return True, u_out, v_out
+
+
+@wp.func
+def _adj_rod_pt(
+  t_from: wp.vec3, t_to: wp.vec3, u_in: wp.vec3, u_val: wp.vec3, u_bar: wp.vec3
+) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
+  """Analytic VJP of support.rod_parallel_transport(t_from, t_to, u_in) -> u_val."""
+  denom = 1.0 + wp.dot(t_from, t_to)
+  alpha = wp.dot(t_to, u_in) / denom
+  s = t_from + t_to
+  u_raw = u_in - alpha * s
+  nu = adjoint_util.safe_sqrt(wp.dot(u_raw, u_raw))
+  u_raw_bar = (u_bar - wp.dot(u_bar, u_val) * u_val) / nu
+  alpha_bar = -wp.dot(u_raw_bar, s)
+  num_bar = alpha_bar / denom
+  denom_bar = -alpha_bar * alpha / denom
+  s_bar = -alpha * u_raw_bar
+  t_from_bar = s_bar + denom_bar * t_to
+  t_to_bar = s_bar + num_bar * u_in + denom_bar * t_from
+  u_in_bar = u_raw_bar + num_bar * t_to
+  return t_from_bar, t_to_bar, u_in_bar
+
+
+@wp.func
+def _adj_orthogonals_u(a: wp.vec3, b_val: wp.vec3, b_bar: wp.vec3) -> wp.vec3:
+  """Analytic VJP of math.orthogonals(a)[0] -> b_val for unit vector a."""
+  ref = wp.vec3(0.0, 1.0, 0.0)
+  if not (-0.5 < a[1] and a[1] < 0.5):
+    ref = wp.vec3(0.0, 0.0, 1.0)
+  b_raw = ref - a * wp.dot(a, ref)
+  nb = adjoint_util.safe_sqrt(wp.dot(b_raw, b_raw))
+  b_raw_bar = (b_bar - wp.dot(b_bar, b_val) * b_val) / nb
+  return -wp.dot(b_raw_bar, a) * ref - wp.dot(a, ref) * b_raw_bar
+
+
+@wp.kernel(enable_backward=False)
+def _flex1d_chain_replay(
+  # Model:
+  flex_vertadr: wp.array[int],
+  flex_bendingadr: wp.array[int],
+  flex_plasticadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_bending: wp.array[float],
+  flex_rigid: wp.array[bool],
+  flex_rod_is_chain: wp.array[bool],
+  flex_rod_root_clamped: wp.array[bool],
+  flex_rod_tail_clamped: wp.array[bool],
+  flex_rod_hingeadr: wp.array[int],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_vert: wp.array[wp.vec2i],
+  # Data in:
+  plastic_in: wp.array2d[float],
+  xquat_in: wp.array2d[wp.quat],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  flex_rod_ref_ok_in: wp.array2d[bool],
+  flex_rod_frame0_loc_in: wp.array3d[wp.vec3],
+  flex_rod_frame0_ref_in: wp.array3d[wp.vec3],
+  flex_rod_tail_loc_in: wp.array3d[wp.vec3],
+  # Out:
+  edge_t_out: wp.array2d[wp.vec3],
+  edge_u_out: wp.array2d[wp.vec3],
+  edge_tp_out: wp.array2d[wp.vec3],
+  edge_l_out: wp.array2d[float],
+  edge_mode_out: wp.array2d[int],
+  edge_anchored_out: wp.array2d[bool],
+  eval_chain_ok_out: wp.array2d[bool],
+  ref_chain_ok_out: wp.array2d[bool],
+  chain_has_ktheta_out: wp.array2d[bool],
+  hinge_dpsi_shift_out: wp.array2d[float],
+):
+  """Replays forward 1D DER rod director propagation and caches per-edge states and modes."""
+  worldid, f = wp.tid()
+  eval_chain_ok_out[worldid, f] = False
+  ref_chain_ok_out[worldid, f] = False
+  chain_has_ktheta_out[worldid, f] = False
+  if flex_rigid[f] or not flex_rod_is_chain[f] or not flex_rod_ref_ok_in[worldid, f]:
+    return
+
+  bendingadr = flex_bendingadr[f]
+  hadr = flex_rod_hingeadr[f]
+  eadr = flex_rod_edgeadr[f]
+  nedge = flex_rod_edgenum[f]
+  nhinge = nedge - 1
+  if eadr < 0 or nhinge <= 0:
+    return
+
+  va = flex_vertadr[f]
+  padr = flex_plasticadr[f]
+  root_clamped = flex_rod_root_clamped[f]
+  tail_clamped = flex_rod_tail_clamped[f]
+
+  t_prev = wp.vec3(0.0)
+  u_prev = wp.vec3(0.0)
+  anc_prev = bool(False)
+  all_ok_kb = bendingadr >= 0 and hadr >= 0
+  has_ktheta = bool(False)
+
+  for e in range(nedge):
+    eid = eadr + e
+    verts_e = flex_rodedge_vert[eid]
+    de = flexvert_xpos_in[worldid, va + verts_e[1]] - flexvert_xpos_in[worldid, va + verts_e[0]]
+    le = wp.length(de)
+    if le < MJ_MINVAL:
+      return
+    te = de / le
+
+    # Determine edge director mode matching support.rod_chain_edge_director verbatim:
+    # 0=clamped, 1=plastic-anchored, 2=spatial-from-prev, 3=unanchored-root-ref, 4=orthogonals.
+    mode = int(-1)
+    anc = bool(False)
+    tp = te
+    ue = wp.vec3(0.0)
+
+    if (e == 0 and root_clamped) or (e == nhinge and tail_clamped):
+      if e == 0:
+        tc_loc = flex_rod_frame0_loc_in[worldid, f, 0]
+        if wp.dot(tc_loc, tc_loc) < 0.25:
+          return
+        bodyid = flex_vertbodyid[va + verts_e[0]]
+        R_body = math.quat_to_mat(xquat_in[worldid, bodyid])
+        tc = R_body @ tc_loc
+        uc = R_body @ flex_rod_frame0_loc_in[worldid, f, 1]
+      else:
+        tc_loc = flex_rod_tail_loc_in[worldid, f, 0]
+        if wp.dot(tc_loc, tc_loc) < 0.25:
+          return
+        bodyid = flex_vertbodyid[va + verts_e[1]]
+        R_body = math.quat_to_mat(xquat_in[worldid, bodyid])
+        tc = R_body @ tc_loc
+        uc = R_body @ flex_rod_tail_loc_in[worldid, f, 1]
+      ok_pt, ue, _ve = support.rod_parallel_transport(tc, te, uc)
+      if not ok_pt:
+        return
+      mode = 0
+      anc = True
+      tp = tc
+    else:
+      has_st, t_s, u_s = support.rod_edge_state(plastic_in, worldid, padr, e)
+      if has_st:
+        ok_pt, ue, _ve = support.rod_parallel_transport(t_s, te, u_s)
+        if ok_pt:
+          mode = 1
+          anc = True
+          tp = t_s
+      if mode < 0:
+        ok_pt = bool(False)
+        if e > 0:
+          ok_pt, ue, _ve = support.rod_parallel_transport(t_prev, te, u_prev)
+          if ok_pt:
+            mode = 2
+        else:
+          t0_ref = flex_rod_frame0_ref_in[worldid, f, 0]
+          u0_ref = flex_rod_frame0_ref_in[worldid, f, 1]
+          if wp.dot(t0_ref, t0_ref) > 0.25:
+            ok_pt, ue, _ve = support.rod_parallel_transport(t0_ref, te, u0_ref)
+            if ok_pt:
+              mode = 3
+        if not ok_pt:
+          ue, _ve = math.orthogonals(te)
+          mode = 4
+        anc = False
+        tp = te
+
+    if e > 0:
+      h = e - 1
+      ok_pth, u_trans, v_trans = support.rod_parallel_transport(t_prev, te, u_prev)
+      if not ok_pth:
+        return
+      dpsi_raw = wp.atan2(wp.dot(ue, v_trans), wp.dot(ue, u_trans))
+      shift = float(0.0)
+      if padr >= 0 and anc_prev and anc:
+        psi_prev = plastic_in[worldid, padr + 6 * nedge + h]
+        shift = -2.0 * wp.pi * wp.round((dpsi_raw - psi_prev) / (2.0 * wp.pi))
+      if hadr >= 0:
+        hinge_dpsi_shift_out[worldid, hadr + h] = shift
+      if all_ok_kb:
+        b_h = bendingadr + 1 + ROD_HINGE_SIZE * h
+        gv0 = va + int(flex_bending[b_h + 0])
+        gv1 = va + int(flex_bending[b_h + 1])
+        gv2 = va + int(flex_bending[b_h + 2])
+        ok_kb, _kb_c, _A0_c, _A1_c = passive._rod_hinge(
+          flexvert_xpos_in[worldid, gv0],
+          flexvert_xpos_in[worldid, gv1],
+          flexvert_xpos_in[worldid, gv2],
+        )
+        if not ok_kb:
+          all_ok_kb = False
+        if flex_bending[b_h + 5] != 0.0 or flex_bending[b_h + 6] > 0.0 or flex_bending[b_h + 9] != 0.0:
+          has_ktheta = True
+
+    edge_t_out[worldid, eid] = te
+    edge_u_out[worldid, eid] = ue
+    edge_tp_out[worldid, eid] = tp
+    edge_l_out[worldid, eid] = le
+    edge_mode_out[worldid, eid] = mode
+    edge_anchored_out[worldid, eid] = anc
+    t_prev = te
+    u_prev = ue
+    anc_prev = anc
+
+  if padr >= 0:
+    ref_chain_ok_out[worldid, f] = True
+  if all_ok_kb:
+    eval_chain_ok_out[worldid, f] = True
+    chain_has_ktheta_out[worldid, f] = has_ktheta
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def _flex1d_chain_phi(
+  # Model:
+  opt_timestep: wp.array[float],
+  qpos0: wp.array2d[float],
+  jnt_qposadr: wp.array[int],
+  jnt_dofadr: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_plasticadr: wp.array[int],
+  flex_bending: wp.array[float],
+  flex_damping: wp.array[float],
+  flex_rigid: wp.array[bool],
+  flex_rodhinge_map: wp.array[wp.vec2i],
+  flex_rod_is_chain: wp.array[bool],
+  flex_rod_has_twist: wp.array[bool],
+  flex_rod_hingeadr: wp.array[int],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_jnt: wp.array[int],
+  # Data in:
+  qpos_in: wp.array2d[float],
+  qvel_in: wp.array2d[float],
+  qacc_in: wp.array2d[float],
+  flex_rodhinge_om0_in: wp.array2d[wp.vec2],
+  # In:
+  lam_in: wp.array2d[float],
+  vert_pos: wp.array2d[wp.vec3],
+  vert_vel: wp.array2d[wp.vec3],
+  vert_lam: wp.array2d[wp.vec3],
+  vert_acc: wp.array2d[wp.vec3],
+  edge_t: wp.array2d[wp.vec3],
+  edge_u: wp.array2d[wp.vec3],
+  edge_tp: wp.array2d[wp.vec3],
+  edge_anchored: wp.array2d[bool],
+  eval_chain_ok: wp.array2d[bool],
+  ref_chain_ok: wp.array2d[bool],
+  chain_has_ktheta: wp.array2d[bool],
+  hinge_dpsi_shift: wp.array2d[float],
+  has_plastic_next_grad: bool,
+  adj_plastic_next: wp.array2d[float],
+  # Out:
+  phi_out: wp.array2d[float],
+):
+  """Per-hinge residual and next-plastic dpsi contraction for open 1D DER rod chains.
+
+  Every per-edge force (ge, -grad, ktheta) splits additively across its incident hinges, so one
+  parallel Warp-AD launch computes all state, twist-DOF, director, and parameter gradients.
+  """
+  worldid, hingeid = wp.tid()
+  mapping = flex_rodhinge_map[hingeid]
+  f = mapping[0]
+  adr = mapping[1]
+  if flex_rigid[f] or not flex_rod_is_chain[f]:
+    return
+
+  h = opt_timestep[worldid % opt_timestep.shape[0]]
+  q0_id = worldid % qpos0.shape[0]
+  d = flex_damping[f]
+  h_idx = hingeid - flex_rod_hingeadr[f]
+  eadr = flex_rod_edgeadr[f]
+  nedge = flex_rod_edgenum[f]
+  e0_id = eadr + h_idx
+  e1_id = e0_id + 1
+
+  jnt0 = flex_rodedge_jnt[e0_id]
+  jnt1 = flex_rodedge_jnt[e1_id]
+  dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
+  dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
+  qadr0 = jnt_qposadr[jnt0] if jnt0 >= 0 else -1
+  qadr1 = jnt_qposadr[jnt1] if jnt1 >= 0 else -1
+  theta0 = (qpos_in[worldid, qadr0] - qpos0[q0_id, qadr0]) if qadr0 >= 0 else 0.0
+  theta1 = (qpos_in[worldid, qadr1] - qpos0[q0_id, qadr1]) if qadr1 >= 0 else 0.0
+  w0_tw = qvel_in[worldid, dof0] if dof0 >= 0 else 0.0
+  w1_tw = qvel_in[worldid, dof1] if dof1 >= 0 else 0.0
+  a0_tw = qacc_in[worldid, dof0] if dof0 >= 0 else 0.0
+  a1_tw = qacc_in[worldid, dof1] if dof1 >= 0 else 0.0
+  lam0_tw = lam_in[worldid, dof0] if dof0 >= 0 else 0.0
+  lam1_tw = lam_in[worldid, dof1] if dof1 >= 0 else 0.0
+
+  k1 = flex_bending[adr + 4]
+  k2 = k1 + flex_bending[adr + 5]
+  kt = flex_bending[adr + 8]
+
+  phi = float(0.0)
+  # Torsional coupling velocity shift & metric (derivative._eff_rod_twist_shift /
+  # _eff_mul_add_rod_twist / _eff_twist_solve / solver._add_rod_twist_metric_dense) apply
+  # whenever flex_rod_has_twist[f], independent of eval_chain_ok. The forward drops the
+  # metric when scale_f = h^2 + h*d <= 0, while the velocity shift has no such gate.
+  if flex_rod_has_twist[f] and kt > 0.0 and (dof0 >= 0 or dof1 >= 0):
+    phi -= (lam1_tw - lam0_tw) * (2.0 * kt) * h * (w1_tw - w0_tw)
+    scale_f = h * h + h * d
+    if scale_f > 0.0:
+      phi -= (lam1_tw - lam0_tw) * (2.0 * kt) * scale_f * (a1_tw - a0_tw)
+
+  eval_ok = eval_chain_ok[worldid, f]
+  ref_ok = ref_chain_ok[worldid, f]
+  vbase = flex_vertadr[f]
+  v0 = vbase + int(flex_bending[adr + 0])
+  v1 = vbase + int(flex_bending[adr + 1])
+  v2 = vbase + int(flex_bending[adr + 2])
+  x0 = vert_pos[worldid, v0]
+  x1 = vert_pos[worldid, v1]
+  x2 = vert_pos[worldid, v2]
+  xv0 = vert_vel[worldid, v0]
+  xv1 = vert_vel[worldid, v1]
+  xv2 = vert_vel[worldid, v2]
+  xl0 = vert_lam[worldid, v0]
+  xl1 = vert_lam[worldid, v1]
+  xl2 = vert_lam[worldid, v2]
+  xa0 = vert_acc[worldid, v0]
+  xa1 = vert_acc[worldid, v1]
+  xa2 = vert_acc[worldid, v2]
+
+  if eval_ok or ref_ok:
+    t0 = edge_t[worldid, e0_id]
+    u0 = edge_u[worldid, e0_id]
+    t1 = edge_t[worldid, e1_id]
+    u1 = edge_u[worldid, e1_id]
+    _ok_pt, u_trans, v_trans = _rod_pt_diff(t0, t1, u0)
+    dpsi_raw = wp.atan2(wp.dot(u1, v_trans), wp.dot(u1, u_trans))
+
+    # Forward._next_rod_twist unwrapped dpsi_h cotangent into d_out.plastic.
+    padr = flex_plasticadr[f]
+    if has_plastic_next_grad and ref_ok and padr >= 0:
+      psi_bar = adj_plastic_next[worldid, padr + 6 * nedge + h_idx]
+      if psi_bar != 0.0:
+        phi += psi_bar * dpsi_raw
+
+  if not eval_ok:
+    # When eval_rod_chains skips a chain (e.g. one hinge folded 180 deg), passive._flex_rod_bending
+    # and _flex_rod_mul fall back to the single-hinge rod_stencil on the remaining valid hinges.
+    ok_fb, kb_fb, A0_fb, A1_fb = _rod_hinge_diff(x0, x1, x2)
+    if ok_fb:
+      g_fb, Wk_fb, Wd_fb = _rod_hinge_weights_diff(kb_fb, flex_bending[adr + 4], flex_bending[adr + 6])
+      u_vel_fb = A0_fb * (xv1 - xv0) + A1_fb * (xv2 - xv1)
+      u_acc_fb = A0_fb * (xa1 - xa0) + A1_fb * (xa2 - xa1)
+      u_lam_fb = A0_fb * (xl1 - xl0) + A1_fb * (xl2 - xl1)
+      phi -= wp.dot(u_lam_fb, g_fb + (h * Wk_fb + d * Wd_fb) * (u_vel_fb + h * u_acc_fb))
+    phi_out[worldid, hingeid] = phi
+    return
+
+  dpsi_h = dpsi_raw + hinge_dpsi_shift[worldid, hingeid]
+
+  _ok_kb, kb, A0, A1 = _rod_hinge_diff(x0, x1, x2)
+  e0_vec = x1 - x0
+  e1_vec = x2 - x1
+  l0 = adjoint_util.safe_sqrt(wp.dot(e0_vec, e0_vec))
+  l1 = adjoint_util.safe_sqrt(wp.dot(e1_vec, e1_vec))
+
+  v0_dir = wp.cross(t0, u0)
+  v1_dir = wp.cross(t1, u1)
+  om0_h = flex_rodhinge_om0_in[worldid, hingeid]
+  w1_0 = om0_h[0]
+  w2_0 = om0_h[1]
+
+  c0 = wp.cos(theta0)
+  s0 = wp.sin(theta0)
+  m1_0 = c0 * u0 + s0 * v0_dir
+  m2_0 = -s0 * u0 + c0 * v0_dir
+  om0_0 = wp.dot(kb, u0)
+  om0_1 = wp.dot(kb, v0_dir)
+  w1_s0 = c0 * om0_0 + s0 * om0_1
+  w2_s0 = -s0 * om0_0 + c0 * om0_1
+  dw1_0 = w1_s0 - w1_0
+  dw2_0 = w2_s0 - w2_0
+  g0_h = k1 * dw1_0 * w2_s0 - k2 * dw2_0 * w1_s0
+  kth0_h = wp.max(0.0, k1 * (w2_s0 * w2_s0 - dw1_0 * w1_s0) + k2 * (w1_s0 * w1_s0 - dw2_0 * w2_s0))
+
+  c1 = wp.cos(theta1)
+  s1 = wp.sin(theta1)
+  m1_1 = c1 * u1 + s1 * v1_dir
+  m2_1 = -s1 * u1 + c1 * v1_dir
+  om1_0 = wp.dot(kb, u1)
+  om1_1 = wp.dot(kb, v1_dir)
+  w1_s1 = c1 * om1_0 + s1 * om1_1
+  w2_s1 = -s1 * om1_0 + c1 * om1_1
+  dw1_1 = w1_s1 - w1_0
+  dw2_1 = w2_s1 - w2_0
+  g1_h = k1 * dw1_1 * w2_s1 - k2 * dw2_1 * w1_s1
+  kth1_h = wp.max(0.0, k1 * (w2_s1 * w2_s1 - dw1_1 * w1_s1) + k2 * (w1_s1 * w1_s1 - dw2_1 * w2_s1))
+
+  dtheta = theta1 - theta0 + dpsi_h
+  tau_h = 2.0 * kt * dtheta
+  g0_h = g0_h - tau_h
+  g1_h = g1_h + tau_h
+
+  # Bending force, Rayleigh damping, velocity shift, and metric.
+  g_kb = (k1 * dw1_0) * m1_0 + (k2 * dw2_0) * m2_0 + (k1 * dw1_1) * m1_1 + (k2 * dw2_1) * m2_1
+  Wk_h = k1 * (wp.outer(m1_0, m1_0) + wp.outer(m1_1, m1_1)) + k2 * (wp.outer(m2_0, m2_0) + wp.outer(m2_1, m2_1))
+  k1k2 = k1 * k2
+  kd1 = adjoint_util.safe_sqrt(k1k2) if k1k2 > 0.0 else 0.0
+  Wd_iso = kd1 * (wp.outer(m1_0, m1_0) + wp.outer(m1_1, m1_1)) + k2 * (wp.outer(m2_0, m2_0) + wp.outer(m2_1, m2_1))
+  r_kb2 = wp.dot(kb, kb)
+  if r_kb2 < MJ_MINVAL * MJ_MINVAL:
+    Wd_h = Wd_iso
+  else:
+    n_kb = kb / adjoint_util.safe_sqrt(r_kb2)
+    Wd_h = wp.dot(n_kb, Wd_iso * n_kb) * wp.outer(n_kb, n_kb)
+
+  u_vel = A0 * (xv1 - xv0) + A1 * (xv2 - xv1)
+  u_acc = A0 * (xa1 - xa0) + A1 * (xa2 - xa1)
+  u_lam = A0 * (xl1 - xl0) + A1 * (xl2 - xl1)
+  phi -= wp.dot(u_lam, g_kb + (h * Wk_h + d * Wd_h) * (u_vel + h * u_acc))
+
+  # Material-frame twist spring force (-grad) on twist DOFs.
+  if dof0 >= 0:
+    phi -= lam0_tw * g0_h
+  if dof1 >= 0:
+    phi -= lam1_tw * g1_h
+
+  # Edge holonomy and parallel-transport vertex forces (ge0 on v0->v1, ge1 on v1->v2).
+  ge0_h = (tau_h / (2.0 * l0)) * kb
+  if edge_anchored[worldid, e0_id]:
+    tp0 = edge_tp[worldid, e0_id]
+    denom0 = l0 * (1.0 + wp.dot(tp0, t0))
+    if denom0 >= MJ_MINVAL:
+      ge0_h += (-g0_h / denom0) * wp.cross(tp0, t0)
+
+  ge1_h = (tau_h / (2.0 * l1)) * kb
+  if edge_anchored[worldid, e1_id]:
+    tp1 = edge_tp[worldid, e1_id]
+    denom1 = l1 * (1.0 + wp.dot(tp1, t1))
+    if denom1 >= MJ_MINVAL:
+      ge1_h += (-g1_h / denom1) * wp.cross(tp1, t1)
+
+  phi += wp.dot(xl0 - xl1, ge0_h) + wp.dot(xl1 - xl2, ge1_h)
+
+  # Twist-angle bending stiffness shift & metric (derivative._eff_rod_ktheta_stiff).
+  if flex_rod_has_twist[f] and chain_has_ktheta[worldid, f]:
+    if dof0 >= 0:
+      phi -= lam0_tw * h * kth0_h * (w0_tw + h * a0_tw)
+    if dof1 >= 0:
+      phi -= lam1_tw * h * kth1_h * (w1_tw + h * a1_tw)
+
+  # Frame-indifferent torsional Rayleigh damper (passive._flex_rod_bending).
+  if kt > 0.0 and (jnt0 >= 0 or jnt1 >= 0):
+    gamma_dot = (w1_tw - w0_tw) + wp.dot(kb, xv1 - xv0) / (2.0 * l0) + wp.dot(kb, xv2 - xv1) / (2.0 * l1)
+    gamma_lam = (lam1_tw - lam0_tw) + wp.dot(kb, xl1 - xl0) / (2.0 * l0) + wp.dot(kb, xl2 - xl1) / (2.0 * l1)
+    phi -= d * (2.0 * kt) * gamma_lam * gamma_dot
+
+  # Vertex j_psi torsional metric term (passive._flex_rod_mul / derivative._eff_flex_rod_stiff
+  # gate on wt = (h^2 + h*d) * 2*kt > 0).
+  wt_jpsi = (h * h + h * d) * (2.0 * kt)
+  if wt_jpsi > 0.0:
+    jpsi_acc = wp.dot(kb, xa1 - xa0) / (2.0 * l0) + wp.dot(kb, xa2 - xa1) / (2.0 * l1)
+    jpsi_lam = wp.dot(kb, xl1 - xl0) / (2.0 * l0) + wp.dot(kb, xl2 - xl1) / (2.0 * l1)
+    phi -= wt_jpsi * jpsi_lam * jpsi_acc
+
+  phi_out[worldid, hingeid] = phi
+
+
+@wp.kernel(enable_backward=False)
+def _flex1d_chain_director_vjp(
+  # Model:
+  flex_vertadr: wp.array[int],
+  flex_plasticadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_rigid: wp.array[bool],
+  flex_rod_is_chain: wp.array[bool],
+  flex_rod_edgeadr: wp.array[int],
+  flex_rod_edgenum: wp.array[int],
+  flex_rodedge_vert: wp.array[wp.vec2i],
+  # Data in:
+  plastic_in: wp.array2d[float],
+  xquat_in: wp.array2d[wp.quat],
+  flex_rod_frame0_loc_in: wp.array3d[wp.vec3],
+  flex_rod_frame0_ref_in: wp.array3d[wp.vec3],
+  flex_rod_tail_loc_in: wp.array3d[wp.vec3],
+  # In:
+  edge_t: wp.array2d[wp.vec3],
+  edge_u: wp.array2d[wp.vec3],
+  edge_l: wp.array2d[float],
+  edge_mode: wp.array2d[int],
+  eval_chain_ok: wp.array2d[bool],
+  ref_chain_ok: wp.array2d[bool],
+  adj_edge_tp: wp.array2d[wp.vec3],
+  adj_plastic_next: wp.array2d[float],
+  # Out:
+  adj_edge_t_out: wp.array2d[wp.vec3],
+  adj_edge_u_out: wp.array2d[wp.vec3],
+  adj_xpos_out: wp.array2d[wp.vec3],
+  adj_plastic_out: wp.array2d[float],
+):
+  """Reverse-chain sweep propagating edge director cotangents into vertex positions & d.plastic."""
+  worldid, f = wp.tid()
+  if flex_rigid[f] or not flex_rod_is_chain[f]:
+    return
+  eadr = flex_rod_edgeadr[f]
+  nedge = flex_rod_edgenum[f]
+  nhinge = nedge - 1
+  if eadr < 0 or nhinge <= 0:
+    return
+
+  padr = flex_plasticadr[f]
+  va = flex_vertadr[f]
+  eval_ok = eval_chain_ok[worldid, f]
+  ref_ok = ref_chain_ok[worldid, f]
+
+  # If _next_rod_twist skipped this chain, d_out.plastic is an unmodified copy of d.plastic.
+  if not ref_ok and padr >= 0 and adj_plastic_next and adj_plastic_out:
+    for i in range(6 * nedge + nhinge):
+      adj_plastic_out[worldid, padr + i] += adj_plastic_next[worldid, padr + i]
+  if not eval_ok and not ref_ok:
+    return
+
+  # Add d_out.plastic (t_e, u_e) cotangents onto per-edge director cotangents.
+  if ref_ok and padr >= 0 and adj_plastic_next:
+    for e in range(nedge):
+      base = padr + 6 * e
+      adj_edge_t_out[worldid, eadr + e] += wp.vec3(
+        adj_plastic_next[worldid, base + 0],
+        adj_plastic_next[worldid, base + 1],
+        adj_plastic_next[worldid, base + 2],
+      )
+      adj_edge_u_out[worldid, eadr + e] += wp.vec3(
+        adj_plastic_next[worldid, base + 3],
+        adj_plastic_next[worldid, base + 4],
+        adj_plastic_next[worldid, base + 5],
+      )
+
+  # Walk backwards along the chain: e = nedge - 1 .. 0.
+  for k in range(nedge):
+    e = nedge - 1 - k
+    eid = eadr + e
+    t_e = edge_t[worldid, eid]
+    u_e = edge_u[worldid, eid]
+    l_e = edge_l[worldid, eid]
+    mode = edge_mode[worldid, eid]
+    t_bar = adj_edge_t_out[worldid, eid]
+    u_bar = adj_edge_u_out[worldid, eid]
+    tp_bar = adj_edge_tp[worldid, eid]
+    verts_e = flex_rodedge_vert[eid]
+
+    if mode == 0:
+      # Clamped static root or tail end: (tc, uc) is constant wrt qpos.
+      if e == 0:
+        bodyid = flex_vertbodyid[va + verts_e[0]]
+        R_body = math.quat_to_mat(xquat_in[worldid, bodyid])
+        tc = R_body @ flex_rod_frame0_loc_in[worldid, f, 0]
+        uc = R_body @ flex_rod_frame0_loc_in[worldid, f, 1]
+      else:
+        bodyid = flex_vertbodyid[va + verts_e[1]]
+        R_body = math.quat_to_mat(xquat_in[worldid, bodyid])
+        tc = R_body @ flex_rod_tail_loc_in[worldid, f, 0]
+        uc = R_body @ flex_rod_tail_loc_in[worldid, f, 1]
+      _tf_bar, tt_bar, _ui_bar = _adj_rod_pt(tc, t_e, uc, u_e, u_bar)
+      t_bar += tt_bar
+    elif mode == 1:
+      # Anchored on d.plastic[padr + 6*e : +6].
+      base = padr + 6 * e
+      t_s = wp.vec3(plastic_in[worldid, base + 0], plastic_in[worldid, base + 1], plastic_in[worldid, base + 2])
+      u_s = wp.vec3(plastic_in[worldid, base + 3], plastic_in[worldid, base + 4], plastic_in[worldid, base + 5])
+      tf_bar, tt_bar, ui_bar = _adj_rod_pt(t_s, t_e, u_s, u_e, u_bar)
+      t_bar += tt_bar
+      if adj_plastic_out:
+        ts_bar = tf_bar + tp_bar
+        adj_plastic_out[worldid, base + 0] += ts_bar[0]
+        adj_plastic_out[worldid, base + 1] += ts_bar[1]
+        adj_plastic_out[worldid, base + 2] += ts_bar[2]
+        adj_plastic_out[worldid, base + 3] += ui_bar[0]
+        adj_plastic_out[worldid, base + 4] += ui_bar[1]
+        adj_plastic_out[worldid, base + 5] += ui_bar[2]
+    elif mode == 2:
+      # Unanchored spatial transport from edge e - 1.
+      t_prev = edge_t[worldid, eid - 1]
+      u_prev = edge_u[worldid, eid - 1]
+      tf_bar, tt_bar, ui_bar = _adj_rod_pt(t_prev, t_e, u_prev, u_e, u_bar)
+      t_bar += tt_bar
+      adj_edge_t_out[worldid, eid - 1] += tf_bar
+      adj_edge_u_out[worldid, eid - 1] += ui_bar
+    elif mode == 3:
+      # Unanchored root transport from static qpos0 reference frame.
+      t0_ref = flex_rod_frame0_ref_in[worldid, f, 0]
+      u0_ref = flex_rod_frame0_ref_in[worldid, f, 1]
+      _tf_bar, tt_bar, _ui_bar = _adj_rod_pt(t0_ref, t_e, u0_ref, u_e, u_bar)
+      t_bar += tt_bar
+    else:
+      # Fallback math.orthogonals(t_e).
+      t_bar += _adj_orthogonals_u(t_e, u_e, u_bar)
+
+    de_bar = (t_bar - wp.dot(t_bar, t_e) * t_e) / l_e
+    adj_xpos_out[worldid, va + verts_e[1]] += de_bar
+    adj_xpos_out[worldid, va + verts_e[0]] -= de_bar
+
+
 @wp.kernel(enable_backward=False)
 def _integrator_vjp(
   # Model:
@@ -1130,6 +2196,18 @@ def _accum_user_adjoint(
 
 
 @wp.kernel(enable_backward=False)
+def _check_plastic_finite(
+  # Data in:
+  plastic_in: wp.array2d[float],
+  # Out:
+  nonfinite_out: wp.array[int],
+):
+  worldid, pid = wp.tid()
+  if not wp.isfinite(plastic_in[worldid, pid]):
+    wp.atomic_max(nonfinite_out, worldid, 1)  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel(enable_backward=False)
 def _sanitize_bwd_state(
   # Model:
   qpos0: wp.array2d[float],
@@ -1158,6 +2236,22 @@ def _sanitize_bwd_state(
     qvel_out[worldid, dofid] = qvel_in[worldid, dofid]
     qacc_out[worldid, dofid] = qacc_in[worldid, dofid]
     rhs_out[worldid, dofid] = rhs[worldid, dofid]
+
+
+@wp.kernel(enable_backward=False)
+def _sanitize_plastic(
+  # Data in:
+  plastic_in: wp.array2d[float],
+  # In:
+  nonfinite: wp.array[int],
+  # Data out:
+  plastic_out: wp.array2d[float],
+):
+  worldid, pid = wp.tid()
+  if nonfinite[worldid] != 0:
+    plastic_out[worldid, pid] = 0.0
+  else:
+    plastic_out[worldid, pid] = plastic_in[worldid, pid]
 
 
 @wp.kernel(enable_backward=False)
@@ -1649,6 +2743,7 @@ def _solve_adjoint_system(
 # here so cache keys, per-array weakref validation, and gate reads cannot drift apart.
 _MODEL_REASON_SCALARS = (
   "nflex",
+  "nq",
   "nv",
   "neq",
   "nu",
@@ -1656,6 +2751,8 @@ _MODEL_REASON_SCALARS = (
   "ntendon",
   "nplastic",
   "nmocap",
+  "nflexrodhinge",
+  "nflexrodedge",
   "has_non_simple_flex",
   "has_flex_passive",
   "has_flex_edge_stiff_damp",
@@ -1667,17 +2764,38 @@ _MODEL_REASON_ARRAYS = (
   "flex_dim",
   "flex_interp",
   "flex_simple",
+  "flex_rigid",
   "flex_passive",
   "flex_edgestiffness",
   "flex_edgedamping",
   "flex_edgeequality",
+  "flex_stiffnessadr",
+  "flex_bendingadr",
+  "flex_vertadr",
+  "flex_vertbodyid",
   "flex_plasticadr",
   "flex_plasticmode",
+  "flex_rod_is_chain",
+  "flex_rod_has_twist",
+  "flex_rod_root_clamped",
+  "flex_rod_tail_clamped",
+  "flex_rod_edgeadr",
+  "flex_rod_edgenum",
+  "flex_rodedge_vert",
+  "flex_rodedge_jnt",
   "jnt_type",
+  "jnt_bodyid",
+  "jnt_qposadr",
+  "jnt_dofadr",
+  "jnt_pos",
+  "jnt_plasticadr",
+  "body_parentid",
+  "body_weldid",
   "body_dofnum",
   "body_simple",
-  "dof_parentid",
   "body_dofadr",
+  "body_ipos",
+  "dof_parentid",
   "eq_type",
   "eq_flex_adr",
   "eq_obj1id",
@@ -1937,7 +3055,7 @@ def _stiffness_survey(m: Model) -> tuple[bool, float, bool, bool]:
 # dataclasses.replace(m) shallow copies hit without retaining models or their device buffers.
 _SUPPORTED_CACHE: dict[
   tuple[int, ...],
-  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...], int, int],
+  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...], int, int, bool, bool],
 ] = {}
 _STIFFNESS_CACHE: dict[
   tuple[int, ...],
@@ -1945,30 +3063,43 @@ _STIFFNESS_CACHE: dict[
 ] = {}
 
 
-def _model_reasons(m: Model) -> tuple[list[str], int, int]:
+def _model_reasons(m: Model) -> tuple[list[str], int, int, bool, bool]:
   """Inspects the fixed model structure and caches the verdict per array identity.
 
   As in adjoint._model_supported, array contents are read once per model: joint stiffness, damping,
   friction loss, limits or gravity compensation edited in place after the first recorded step are
   not re-checked. Option flags and flex_stiffness are checked in step_supported.
 
-  Returns (reasons, need_rows, need_nnz) where need_rows/need_nnz are the total flex edge equality
-  constraint rows and Jacobian nonzeros across all EqType.FLEX records.
+  Returns (reasons, need_rows, need_nnz, has_centerline_rod, has_chain_rod) where need_rows and
+  need_nnz are the total flex edge equality constraint rows and Jacobian nonzeros across all
+  EqType.FLEX records.
   """
   key = _cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
   cached = _SUPPORTED_CACHE.get(key)
   if cached is not None and _refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
     if not cached[1] or m.flex_dim.device.is_capturing:
-      return list(cached[1]), cached[2], cached[3]
+      return list(cached[1]), cached[2], cached[3], cached[4], cached[5]
 
   h = _HostArrays(m, _MODEL_REASON_ARRAYS)
   reasons = []
+  has_centerline_rod = False
+  has_chain_rod = False
+  is_chain = np.zeros(m.nflex, dtype=bool)
+  flex_rigid = np.zeros(m.nflex, dtype=bool)
+  body_weldid = h["body_weldid"]
+  twist_jnts: set[int] = set()
+  expected_plastic = 0
+
   if m.nflex == 0:
     reasons.append("the discrete integrator without a flex")
   else:
     flex_dim = h["flex_dim"]
-    if np.any(flex_dim != 3):
-      reasons.append("flexes with dimension other than 3 (1D rods and 2D shells)")
+    flex_rigid = h["flex_rigid"]
+    is_chain = h["flex_rod_is_chain"]
+    if np.any((flex_dim != 1) & (flex_dim != 3)):
+      reasons.append("flexes with dimension other than 1 or 3 (2D shells)")
+    if np.any((flex_dim == 1) & (h["flex_stiffnessadr"] >= 0)):
+      reasons.append("1D flexes with stretch stiffness")
     if np.any(h["flex_interp"] != 0):
       reasons.append("interpolated flexes")
     if m.has_non_simple_flex or not np.all(h["flex_simple"]):
@@ -1980,19 +3111,119 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
     flex_eq = h["flex_edgeequality"]
     if np.any((flex_eq != 0) & (flex_eq != 1)):
       reasons.append("flex strain equality constraints")
-    if np.any(h["flex_plasticadr"] >= 0) or np.any(h["flex_plasticmode"] != 0):
-      reasons.append("flex plasticity")
+    if np.any(h["flex_plasticmode"] != 0):
+      reasons.append("elastoplastic flexes")
+    plastic_adr = h["flex_plasticadr"]
+    if np.any((~is_chain) & (plastic_adr >= 0)):
+      reasons.append("plasticity on non-chain flexes")
+    if np.any((~flex_rigid) & h["flex_rod_has_twist"] & (~is_chain)):
+      reasons.append("unsupported 1D rod twist configuration")
+
+    # Validate open 1D DER rod chains: static clamped ends, twist joints, and d.plastic layout.
+    rod_edgeadr = h["flex_rod_edgeadr"]
+    rod_edgenum = h["flex_rod_edgenum"]
+    rodedge_vert = h["flex_rodedge_vert"]
+    rodedge_jnt = h["flex_rodedge_jnt"]
+    root_clamped = h["flex_rod_root_clamped"]
+    tail_clamped = h["flex_rod_tail_clamped"]
+    vertadr = h["flex_vertadr"]
+    vertbodyid = h["flex_vertbodyid"]
+    clamped_moving = False
+    dup_twist_jnt = False
+    plastic_bad = False
+    plastic_used = np.zeros(m.nplastic, dtype=bool)
+    for f in range(m.nflex):
+      if not is_chain[f] or flex_rigid[f]:
+        continue
+      eadr = int(rod_edgeadr[f])
+      nedge = int(rod_edgenum[f])
+      va = int(vertadr[f])
+      if root_clamped[f] and nedge > 0:
+        b_root = int(vertbodyid[va + int(rodedge_vert[eadr, 0])])
+        if int(body_weldid[b_root]) != 0:
+          clamped_moving = True
+      if tail_clamped[f] and nedge > 0:
+        b_tail = int(vertbodyid[va + int(rodedge_vert[eadr + nedge - 1, 1])])
+        if int(body_weldid[b_tail]) != 0:
+          clamped_moving = True
+      for e in range(nedge):
+        j = int(rodedge_jnt[eadr + e])
+        if j >= 0:
+          if j in twist_jnts:
+            dup_twist_jnt = True
+          twist_jnts.add(j)
+      padr = int(plastic_adr[f])
+      if padr >= 0:
+        size_f = 6 * nedge + max(0, nedge - 1)
+        if padr + size_f > m.nplastic or np.any(plastic_used[padr : padr + size_f]):
+          plastic_bad = True
+        else:
+          plastic_used[padr : padr + size_f] = True
+        expected_plastic += size_f
+    if clamped_moving:
+      reasons.append("clamped 1D rod ends on moving bodies")
+    if dup_twist_jnt:
+      reasons.append("duplicate 1D rod twist joints")
+    if plastic_bad:
+      reasons.append("malformed 1D rod plastic layout")
+
+    has_chain_rod = bool(m.nflexrodedge > 0 and m.nflexrodhinge > 0 and np.any((flex_dim == 1) & (~flex_rigid) & is_chain))
+    has_centerline_rod = bool(
+      m.nflexrodhinge > 0 and np.any((flex_dim == 1) & (~flex_rigid) & (~is_chain) & (h["flex_bendingadr"] >= 0))
+    )
+
   if m.nv == 0:
     reasons.append("models with zero degrees of freedom (nv == 0)")
-  if np.any(h["jnt_type"] != JointType.SLIDE):
-    reasons.append("joints other than the slide joints of flex vertex bodies (rigid bodies)")
+
+  jnt_type = h["jnt_type"]
+  jnt_bodyid = h["jnt_bodyid"]
+  jnt_qposadr = h["jnt_qposadr"]
+  jnt_dofadr = h["jnt_dofadr"]
+  jnt_pos = h["jnt_pos"]
+  body_parentid = h["body_parentid"]
+  body_dofnum = h["body_dofnum"]
+  body_simple = h["body_simple"]
+  body_dofadr = h["body_dofadr"]
+  body_ipos = h["body_ipos"]
+  dof_parentid = h["dof_parentid"]
+
+  if m.nq != m.nv or not np.array_equal(jnt_qposadr, jnt_dofadr):
+    reasons.append("models with nq != nv or non-identity qpos/dof mapping")
+
+  twist_bodies: set[int] = set()
+  bad_joint = False
+  for j in range(len(jnt_type)):
+    jt = int(jnt_type[j])
+    if j in twist_jnts:
+      b = int(jnt_bodyid[j])
+      dof = int(jnt_dofadr[j])
+      if (
+        jt != int(JointType.HINGE)
+        or int(body_dofnum[b]) != 1
+        or int(dof_parentid[dof]) != -1
+        or int(body_weldid[int(body_parentid[b])]) != 0
+        or np.any(jnt_pos[:, j] != 0.0)
+        or np.any(body_ipos[:, b] != 0.0)
+      ):
+        bad_joint = True
+      twist_bodies.add(b)
+    elif jt != int(JointType.SLIDE):
+      bad_joint = True
+  if bad_joint:
+    reasons.append("joints other than flex vertex slide joints and 1D rod twist hinges (rigid bodies)")
   else:
-    dofnum = h["body_dofnum"]
-    moving = dofnum > 0
-    simple = h["body_simple"][moving] == 2
-    rooted = h["dof_parentid"][h["body_dofadr"][moving]] == -1
-    if not (np.all(dofnum[moving] == 3) and np.all(simple) and np.all(rooted)):
+    moving_bad = False
+    for b in range(len(body_dofnum)):
+      dn = int(body_dofnum[b])
+      if dn == 0 or b in twist_bodies:
+        continue
+      if dn != 3 or int(body_simple[b]) != 2 or int(dof_parentid[int(body_dofadr[b])]) != -1:
+        moving_bad = True
+    if moving_bad:
       reasons.append("moving bodies that are not free-standing 3-slider bodies")
+  if twist_bodies and any(int(body_weldid[b]) in twist_bodies and b not in twist_bodies for b in range(len(body_weldid))):
+    reasons.append("bodies welded to a 1D rod twist-hinge body")
+
   if m.nu or m.na:
     reasons.append("actuators")
   if m.ntendon:
@@ -2009,8 +3240,10 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
       flex_ids = h["eq_obj1id"][h["eq_flex_adr"]]
       need_rows = int(np.sum(h["flex_efcnum"][flex_ids]))
       need_nnz = int(np.sum(h["flex_efcnnz"][flex_ids]))
-  if m.nplastic:
-    reasons.append("plasticity")
+  if np.any(h["jnt_plasticadr"] >= 0):
+    reasons.append("joint plasticity")
+  if m.nplastic != expected_plastic:
+    reasons.append("plasticity other than 1D DER rod reference frames")
   if m.has_fluid:
     reasons.append("fluid forces")
   if m.flg_adhesion:
@@ -2029,8 +3262,8 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
     reasons.append("joint friction loss")
 
   refs = _cache_refs(m, _MODEL_REASON_ARRAYS, _SUPPORTED_CACHE, key)
-  _SUPPORTED_CACHE[key] = (refs, tuple(reasons), need_rows, need_nnz)
-  return reasons, need_rows, need_nnz
+  _SUPPORTED_CACHE[key] = (refs, tuple(reasons), need_rows, need_nnz, has_centerline_rod, has_chain_rod)
+  return reasons, need_rows, need_nnz, has_centerline_rod, has_chain_rod
 
 
 def _stiffness_reasons(m: Model) -> list[str]:
@@ -2068,7 +3301,7 @@ def _stiffness_reasons(m: Model) -> list[str]:
 
 def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, ...]:
   """Returns the reasons the discrete step of this model has no analytic backward."""
-  reasons, need_rows, need_nnz = _model_reasons(m)
+  reasons, need_rows, need_nnz, _has_centerline_rod, _has_chain_rod = _model_reasons(m)
   if not reasons:
     reasons = _stiffness_reasons(m)
   # Option flags can change between steps and are never cached.
@@ -2114,26 +3347,36 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
   if inputs:
     reasons.append("input gradients for " + ", ".join(inputs))
   if reasons:
-    return ("adjoint.step_backward with the discrete integrator supports only stock 3D flexes and not: " + "; ".join(reasons),)
+    return (
+      "adjoint.step_backward with the discrete integrator supports only stock 1D and 3D flexes and not: " + "; ".join(reasons),
+    )
   return ()
 
 
 @event_scope
 def _accumulate_flex_vjp(
   m: Model,
+  d: Data,
+  d_out: Data,
   d_bwd: Data,
+  lam: wp.array,
   xvel: wp.array,
   xlam: wp.array,
   xacc: wp.array,
   has_eq: bool,
+  has_centerline_rod: bool,
+  has_chain_rod: bool,
   adj_xpos: wp.array,
   adj_xvel: wp.array,
+  res_qpos: wp.array,
+  res_qvel: wp.array,
 ):
   """Accumulates local flex-law and edge-equality residual VJPs into state/param grads."""
   nworld = d_bwd.nworld
   xpos = d_bwd.flexvert_xpos
   damping_grad = m.flex_damping.grad if m.flex_damping.requires_grad else None
   length0_grad = m.flexedge_length0.grad if m.flexedge_length0.requires_grad else None
+  bending_grad = m.flex_bending.grad if m.flex_bending.requires_grad else None
 
   # Per-law guards avoid compiling unused module="unique" VJP kernels and cloning scratch buffers.
   if m.nflexelem > 0 and m.nflexstiffness > 0:
@@ -2193,6 +3436,151 @@ def _accumulate_flex_vjp(
       ]
       adjoint_util._launch_vjp(_flex3d_phi_snh, (nworld, m.nflexelem), snh_pairs, [phi_elem], [phi_elem.grad])
 
+  if has_centerline_rod:
+    phi_cl = wp.zeros((nworld, m.nflexrodhinge), dtype=float, requires_grad=True)
+    phi_cl.grad.fill_(1.0)
+    cl_pairs = [
+      (m.opt.timestep, None),
+      (m.flex_vertadr, None),
+      (m.flex_bending, bending_grad),
+      (m.flex_damping, damping_grad),
+      (m.flex_rigid, None),
+      (m.flex_rodhinge_map, None),
+      (m.flex_rod_is_chain, None),
+      (xpos, adj_xpos),
+      (xvel, adj_xvel),
+      (xlam, None),
+      (xacc, None),
+    ]
+    adjoint_util._launch_vjp(_flex1d_centerline_phi, (nworld, m.nflexrodhinge), cl_pairs, [phi_cl], [phi_cl.grad])
+
+  if has_chain_rod:
+    edge_t = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    edge_u = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    edge_tp = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    edge_l = wp.zeros((nworld, m.nflexrodedge), dtype=float)
+    edge_mode = wp.zeros((nworld, m.nflexrodedge), dtype=int)
+    edge_anchored = wp.zeros((nworld, m.nflexrodedge), dtype=bool)
+    eval_chain_ok = wp.zeros((nworld, m.nflex), dtype=bool)
+    ref_chain_ok = wp.zeros((nworld, m.nflex), dtype=bool)
+    chain_has_ktheta = wp.zeros((nworld, m.nflex), dtype=bool)
+    hinge_dpsi_shift = wp.zeros((nworld, m.nflexrodhinge), dtype=float)
+
+    wp.launch(
+      _flex1d_chain_replay,
+      dim=(nworld, m.nflex),
+      inputs=[
+        m.flex_vertadr,
+        m.flex_bendingadr,
+        m.flex_plasticadr,
+        m.flex_vertbodyid,
+        m.flex_bending,
+        m.flex_rigid,
+        m.flex_rod_is_chain,
+        m.flex_rod_root_clamped,
+        m.flex_rod_tail_clamped,
+        m.flex_rod_hingeadr,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_vert,
+        d_bwd.plastic,
+        d_bwd.xquat,
+        xpos,
+        d_bwd.flex_rod_ref_ok,
+        d_bwd.flex_rod_frame0_loc,
+        d_bwd.flex_rod_frame0_ref,
+        d_bwd.flex_rod_tail_loc,
+      ],
+      outputs=[
+        edge_t,
+        edge_u,
+        edge_tp,
+        edge_l,
+        edge_mode,
+        edge_anchored,
+        eval_chain_ok,
+        ref_chain_ok,
+        chain_has_ktheta,
+        hinge_dpsi_shift,
+      ],
+    )
+
+    adj_edge_t = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    adj_edge_u = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    adj_edge_tp = wp.zeros((nworld, m.nflexrodedge), dtype=wp.vec3)
+    has_plastic_out_grad = d_out.plastic.grad is not None and d_out.plastic.size > 0
+    adj_plastic_out_arg = d_out.plastic.grad if has_plastic_out_grad else d_bwd.plastic
+
+    phi_chain = wp.zeros((nworld, m.nflexrodhinge), dtype=float, requires_grad=True)
+    phi_chain.grad.fill_(1.0)
+    chain_pairs = [
+      (m.opt.timestep, None),
+      (m.qpos0, None),
+      (m.jnt_qposadr, None),
+      (m.jnt_dofadr, None),
+      (m.flex_vertadr, None),
+      (m.flex_plasticadr, None),
+      (m.flex_bending, bending_grad),
+      (m.flex_damping, damping_grad),
+      (m.flex_rigid, None),
+      (m.flex_rodhinge_map, None),
+      (m.flex_rod_is_chain, None),
+      (m.flex_rod_has_twist, None),
+      (m.flex_rod_hingeadr, None),
+      (m.flex_rod_edgeadr, None),
+      (m.flex_rod_edgenum, None),
+      (m.flex_rodedge_jnt, None),
+      (d_bwd.qpos, res_qpos),
+      (d_bwd.qvel, res_qvel),
+      (d_bwd.qacc, None),
+      (d_bwd.flex_rodhinge_om0, None),
+      (lam, None),
+      (xpos, adj_xpos),
+      (xvel, adj_xvel),
+      (xlam, None),
+      (xacc, None),
+      (edge_t, adj_edge_t),
+      (edge_u, adj_edge_u),
+      (edge_tp, adj_edge_tp),
+      (edge_anchored, None),
+      (eval_chain_ok, None),
+      (ref_chain_ok, None),
+      (chain_has_ktheta, None),
+      (hinge_dpsi_shift, None),
+      (has_plastic_out_grad, None),
+      (adj_plastic_out_arg, None),
+    ]
+    adjoint_util._launch_vjp(_flex1d_chain_phi, (nworld, m.nflexrodhinge), chain_pairs, [phi_chain], [phi_chain.grad])
+
+    wp.launch(
+      _flex1d_chain_director_vjp,
+      dim=(nworld, m.nflex),
+      inputs=[
+        m.flex_vertadr,
+        m.flex_plasticadr,
+        m.flex_vertbodyid,
+        m.flex_rigid,
+        m.flex_rod_is_chain,
+        m.flex_rod_edgeadr,
+        m.flex_rod_edgenum,
+        m.flex_rodedge_vert,
+        d_bwd.plastic,
+        d_bwd.xquat,
+        d_bwd.flex_rod_frame0_loc,
+        d_bwd.flex_rod_frame0_ref,
+        d_bwd.flex_rod_tail_loc,
+        edge_t,
+        edge_u,
+        edge_l,
+        edge_mode,
+        eval_chain_ok,
+        ref_chain_ok,
+        adj_edge_tp,
+        d_out.plastic.grad,
+      ],
+      outputs=[adj_edge_t, adj_edge_u, adj_xpos, d.plastic.grad],
+    )
+
   if has_eq:
     solref_grad = m.eq_solref.grad if m.eq_solref.requires_grad else None
     solimp_grad = m.eq_solimp.grad if m.eq_solimp.requires_grad else None
@@ -2224,8 +3612,8 @@ def _accumulate_flex_vjp(
 def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   """Maps d_out state gradients to d and to supported flex/equality parameters.
 
-  Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
-  from d on bc.scratch, so d_out may have been refreshed by fwd_kinematics since the step.
+  Reads d.qpos, d.qvel, d.plastic, d.eq_active and d_out.qacc. Position-dependent quantities are
+  recomputed on bc.scratch, so d_out may have been refreshed by fwd_kinematics since the step.
 
   Body and site poses of d_out are step outputs computed before integration, as for the other
   integrators: their gradients map to d.qpos through the kinematics at d.qpos and are consumed.
@@ -2242,6 +3630,7 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   NaN if any world is non-finite (matching rigid adjoint.py).
   """
   nworld, nv = d.nworld, m.nv
+  _reasons, _need_rows, _need_nnz, has_centerline_rod, has_chain_rod = _model_reasons(m)
   scratch = bc.scratch
   if scratch.nworld < nworld:
     raise ValueError(f"BackwardContext nworld ({scratch.nworld}) is smaller than Data nworld ({nworld})")
@@ -2264,6 +3653,7 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
 
   # Short-circuit worlds with non-finite state/cotangent before replay and iterative solves so
   # NaN states never burn full opt.iterations in PCG/CG, then restore NaN into lam for those worlds.
+  wp.launch(_check_plastic_finite, dim=(nworld, m.nplastic), inputs=[d.plastic], outputs=[nonfinite])
   adj_qacc_clean = wp.empty((nworld, nv), dtype=float)
   wp.launch(
     _sanitize_bwd_state,
@@ -2271,6 +3661,7 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
     inputs=[m.qpos0, d.qpos, d.qvel, d_out.qacc, adj_qacc, nonfinite],
     outputs=[scratch.qpos, scratch.qvel, scratch.qacc, adj_qacc_clean],
   )
+  wp.launch(_sanitize_plastic, dim=(nworld, m.nplastic), inputs=[d.plastic, nonfinite], outputs=[scratch.plastic])
 
   d_bwd = dataclasses.replace(
     scratch,
@@ -2305,7 +3696,8 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
   _solve_adjoint_system(m, d_bwd, lam, adj_qacc_clean, has_eq, use_newton, bc, d_out.overflow)
   wp.launch(_fill_nonfinite_nan, dim=(nworld, nv), inputs=[nonfinite], outputs=[lam])
 
-  # The stretch forces, Hessians, dampers and edge equalities act on world-frame vertices.
+  # The stretch/bending forces, Hessians, dampers and edge equalities act on world-frame vertices
+  # (and 1D rod twist DOFs directly in res_qpos / res_qvel).
   xlam = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
   xacc = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
   xvel = wp.empty((nworld, m.nflexvert), dtype=wp.vec3)
@@ -2315,10 +3707,26 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
 
   adj_xpos = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
   adj_xvel = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
-  _accumulate_flex_vjp(m, d_bwd, xvel, xlam, xacc, has_eq, adj_xpos, adj_xvel)
-
   res_qpos = wp.zeros((nworld, nv), dtype=float)
   res_qvel = wp.zeros((nworld, nv), dtype=float)
+  _accumulate_flex_vjp(
+    m,
+    d,
+    d_out,
+    d_bwd,
+    lam,
+    xvel,
+    xlam,
+    xacc,
+    has_eq,
+    has_centerline_rod,
+    has_chain_rod,
+    adj_xpos,
+    adj_xvel,
+    res_qpos,
+    res_qvel,
+  )
+
   passive.flex_scatter(m, d_bwd, res_qpos, adj_xpos)
   passive.flex_scatter(m, d_bwd, res_qvel, adj_xvel)
 
@@ -2339,6 +3747,8 @@ def step_backward(m: Model, d: Data, d_out: Data, bc: BackwardContext):
     inputs=[d_out.qpos.grad, adj_qvel, res_qpos, res_qvel, nonfinite],
     outputs=[d.qpos.grad, d.qvel.grad],
   )
+  if d.plastic.grad is not None:
+    wp.launch(_fill_nonfinite_nan, dim=(nworld, m.nplastic), inputs=[nonfinite], outputs=[d.plastic.grad])
 
   # Applied forces enter qfrc_smooth linearly; rooted 3-slider Jacobians do not depend on qpos.
   if d.qfrc_applied.grad is not None:
