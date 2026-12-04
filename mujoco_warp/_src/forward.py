@@ -332,14 +332,15 @@ def _next_activation(
   actnum = actuator_actnum[uid]
   dyntype = actuator_dyntype[uid]
 
-  if dyntype == DynType.DCMOTOR:
-    if not limit:
-      # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta
-      h = act_dot_scale * opt_timestep[opt_timestep_id]
-      for j in range(actadr, actadr + actnum):
-        act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
-      return
+  if not limit and dyntype != DynType.USER:
+    # rk4 stage: explicit euler with the stage-scaled timestep, as in mj_RungeKutta; the exact
+    # integration of filterexact and dcmotor states only applies to the final advance
+    h = act_dot_scale * opt_timestep[opt_timestep_id]
+    for j in range(actadr, actadr + actnum):
+      act_out[worldid, j] = act_in[worldid, j] + act_dot_in[worldid, j] * h
+    return
 
+  if dyntype == DynType.DCMOTOR:
     dynprm = actuator_dynprm[actuator_dynprm_id, uid]
     gainprm = actuator_gainprm[actuator_gainprm_id, uid]
     biasprm = actuator_biasprm[actuator_biasprm_id, uid]
@@ -3007,7 +3008,7 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
   if m.opt.run_collision_detection:
     if sleep_enabled:
       ctx = collision_driver.prepare_collision_context(m, d)
-      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False)
+      collision_driver.collision(m, d, ctx=ctx, sort_contacts=False, update_awake_treepairs=False)
 
       ctx.woke.zero_()
       sleep.wake_collision(m, d, woke=ctx.woke)
@@ -3036,19 +3037,6 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
     else:
       collision_driver.collision(m, d)
 
-  # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
-  if needs_eq_com_vel(m):
-    smooth.com_vel(m, d)
-  constraint.make_constraint(m, d)
-
-  # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
-  wp.launch(
-    _check_overflow_builder(int(m.opt.warn_overflow)),
-    dim=d.nworld,
-    inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
-    outputs=[d.overflow],
-  )
-
   if sleep_enabled:
     if m.neq > 0:
       woke_eq = wp.zeros(1, dtype=int) if m.opt.graph_conditional else None
@@ -3058,13 +3046,26 @@ def fwd_position(m: Model, d: Data, factorize: bool = True):
       else:
         sleep.update_sleep(m, d)
 
+  # Connect/weld Jdot*v reads cvel and cdof_dot while constructing acceleration targets.
+  if needs_eq_com_vel(m):
+    smooth.com_vel(m, d)
+  constraint.make_constraint(m, d, update_active_dofs=False)
+
+  # flag contacts and rows dropped by this pass: forward and the RK4 stages never reach _advance
+  wp.launch(
+    _check_overflow_builder(int(m.opt.warn_overflow)),
+    dim=d.nworld,
+    inputs=[d.nefc, d.nworld, d.naconmax, d.njmax, d.nacon, d.ncollision],
+    outputs=[d.overflow],
+  )
+
   smooth.crb(m, d)
   smooth.tendon_armature(m, d)
   if factorize:
     smooth.factor_m(m, d)
 
   if sleep_enabled and not (m.opt.disableflags & DisableBit.ISLAND):
-    island.island(m, d)
+    island.island(m, d, skip_no_sleep=True)
   smooth.transmission(m, d)
   if m.opt.integrator == IntegratorType.DISCRETE:
     derivative.eff_build(m, d)
@@ -3954,7 +3955,7 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
   fwd_acceleration(m, d, factorize=True)
 
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d)
+    solver.solve(m, d, update_active_dofs=False)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
@@ -4013,9 +4014,24 @@ _STEP_STATE_FIELDS = (
 )
 
 
+def _copy_arrays(src, dst):
+  """Copies every array of a (nested) dataclass."""
+  for field in dataclasses.fields(src):
+    value = getattr(src, field.name)
+    if isinstance(value, wp.array):
+      if value.size:
+        wp.copy(getattr(dst, field.name), value)
+    elif dataclasses.is_dataclass(value):
+      _copy_arrays(value, getattr(dst, field.name))
+
+
 def _copy_state(m: Model, d: Data, d_out: Data):
   """Copies step inputs and values retained by skipped forward stages."""
-  sleep_enabled = bool(m.opt.enableflags & EnableBit.SLEEP)
+  if m.opt.enableflags & EnableBit.SLEEP:
+    # Forward stages skip sleeping trees and refresh sleep bookkeeping only on transitions, so any
+    # per-tree value can be carried over from the previous step: copy everything.
+    _copy_arrays(d, d_out)
+    return
   skip_smooth = smooth.skip_qacc_smooth(m, d_out)
   for name in _STEP_STATE_FIELDS:
     src = getattr(d, name)
@@ -4024,35 +4040,13 @@ def _copy_state(m: Model, d: Data, d_out: Data):
   if not (m.opt.disableflags & DisableBit.WARMSTART):
     wp.copy(d_out.qacc_warmstart, d.qacc_warmstart)
   if skip_smooth:
+    # Disabled smooth solves keep the previous solution and factorization.
     wp.copy(d_out.qacc_smooth, d.qacc_smooth)
-  if skip_smooth or sleep_enabled:
-    # Factorization skips sleeping blocks and disabled smooth solves.
     wp.copy(d_out.qLD, d.qLD)
     wp.copy(d_out.qLDiagInv, d.qLDiagInv)
     if m.opt.integrator == IntegratorType.DISCRETE:
       wp.copy(d_out.qHLD, d.qHLD)
       wp.copy(d_out.qHDiagInv, d.qHDiagInv)
-  if sleep_enabled:
-    # Sleep bookkeeping is refreshed only on transitions; dynamics skip sleeping trees.
-    for name in (
-      "tree_asleep",
-      "tree_awake",
-      "ntree_awake",
-      "nbody_awake",
-      "nv_awake",
-      "body_awake",
-      "body_awake_ind",
-      "dof_awake_ind",
-      "crb",
-      "M",
-      "cvel",
-      "cdof_dot",
-    ):
-      src = getattr(d, name)
-      if src.size:
-        wp.copy(getattr(d_out, name), src)
-    if m.opt.integrator == IntegratorType.IMPLICIT:
-      wp.copy(d_out.qLU, d.qLU)
   if not m.opt.run_collision_detection:
     # Contacts are caller-provided inputs when collision detection is skipped.
     wp.copy(d_out.nacon, d.nacon)
@@ -4116,7 +4110,7 @@ def step2(m: Model, d: Data):
   fwd_actuation(m, d)
   fwd_acceleration(m, d)
   if not ipc.ipc_skip_constraint(m):
-    solver.solve(m, d)
+    solver.solve(m, d, update_active_dofs=False)
     if m.opt.integrator == IntegratorType.DISCRETE:
       launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False)
   else:
