@@ -540,6 +540,40 @@ def _adj_rod_pt(
 
 
 @wp.func
+def _rod_ktheta_diff(
+  # In:
+  k1: float,
+  dk: float,
+  w1_s: float,
+  w2_s: float,
+  w1_0: float,
+  w2_0: float,
+  dw2: float,
+) -> float:
+  """Per-edge twist-angle bending stiffness ktheta with right-hand D_+ at dk == 0."""
+  # Substituting k2 = k1 + dk into k1*(w2_s^2 - dw1*w1_s) + k2*(w1_s^2 - dw2*w2_s) cancels
+  # +-k1*(w1_s^2 - w2_s^2), leaving k1*(w1_0*w1_s + w2_0*w2_s) + dk*(w1_s^2 - dw2*w2_s).
+  # Factoring preserves tiny |dk| <= ulp(k1), and checking p1 == -p2 avoids CUDA FMA noise
+  # when om0 . omega_s == 0 (straight hinges and orthogonal bends of curved hinges).
+  p1 = w1_0 * w1_s
+  p2 = w2_0 * w2_s
+  s_dk = w1_s * w1_s - dw2 * w2_s
+  if p1 == -p2:
+    if dk == 0.0:
+      if s_dk > 0.0:
+        return dk * s_dk
+      return 0.0
+    if (dk > 0.0 and s_dk > 0.0) or (dk < 0.0 and s_dk < 0.0):
+      # p1 + p2 == 0 in value, but keeps its (k1 * w1_0, k1 * w2_0) state derivatives.
+      return k1 * (p1 + p2) + dk * s_dk
+    return 0.0
+  in_val = k1 * (p1 + p2) + dk * s_dk
+  if in_val > 0.0:
+    return in_val
+  return 0.0
+
+
+@wp.func
 def _adj_orthogonals_u(a: wp.vec3, b_val: wp.vec3, b_bar: wp.vec3) -> wp.vec3:
   """Analytic VJP of math.orthogonals(a)[0] -> b_val for unit vector a."""
   ref = wp.vec3(0.0, 1.0, 0.0)
@@ -584,14 +618,12 @@ def _flex1d_chain_replay(
   edge_anchored_out: wp.array2d[bool],
   eval_chain_ok_out: wp.array2d[bool],
   ref_chain_ok_out: wp.array2d[bool],
-  chain_has_ktheta_out: wp.array2d[bool],
   hinge_dpsi_shift_out: wp.array2d[float],
 ):
   """Replays forward 1D DER rod director propagation and caches per-edge states and modes."""
   worldid, f = wp.tid()
   eval_chain_ok_out[worldid, f] = False
   ref_chain_ok_out[worldid, f] = False
-  chain_has_ktheta_out[worldid, f] = False
   if flex_rigid[f] or not flex_rod_is_chain[f] or not flex_rod_ref_ok_in[worldid, f]:
     return
 
@@ -612,7 +644,6 @@ def _flex1d_chain_replay(
   u_prev = wp.vec3(0.0)
   anc_prev = bool(False)
   all_ok_kb = bendingadr >= 0 and hadr >= 0
-  has_ktheta = bool(False)
 
   for e in range(nedge):
     eid = eadr + e
@@ -704,8 +735,6 @@ def _flex1d_chain_replay(
         )
         if not ok_kb:
           all_ok_kb = False
-        if flex_bending[b_h + 5] != 0.0 or flex_bending[b_h + 6] > 0.0 or flex_bending[b_h + 9] != 0.0:
-          has_ktheta = True
 
     edge_t_out[worldid, eid] = te
     edge_u_out[worldid, eid] = ue
@@ -721,7 +750,6 @@ def _flex1d_chain_replay(
     ref_chain_ok_out[worldid, f] = True
   if all_ok_kb:
     eval_chain_ok_out[worldid, f] = True
-    chain_has_ktheta_out[worldid, f] = has_ktheta
 
 
 @cache_kernel
@@ -766,7 +794,6 @@ def _flex1d_chain_phi(deterministic: bool = False):
     edge_anchored: wp.array2d[bool],
     eval_chain_ok: wp.array2d[bool],
     ref_chain_ok: wp.array2d[bool],
-    chain_has_ktheta: wp.array2d[bool],
     hinge_dpsi_shift: wp.array2d[float],
     has_plastic_next_grad: bool,
     adj_plastic_next: wp.array2d[float],
@@ -814,7 +841,8 @@ def _flex1d_chain_phi(deterministic: bool = False):
     lam1_tw = lam_in[worldid, dof1] if dof1 >= 0 else 0.0
 
     k1 = flex_bending[adr + 4]
-    k2 = k1 + flex_bending[adr + 5]
+    dk = flex_bending[adr + 5]
+    k2 = k1 + dk
     kt = flex_bending[adr + 8]
 
     phi = float(0.0)
@@ -905,7 +933,7 @@ def _flex1d_chain_phi(deterministic: bool = False):
     dw1_0 = w1_s0 - w1_0
     dw2_0 = w2_s0 - w2_0
     g0_h = k1 * dw1_0 * w2_s0 - k2 * dw2_0 * w1_s0
-    kth0_h = wp.max(0.0, k1 * (w2_s0 * w2_s0 - dw1_0 * w1_s0) + k2 * (w1_s0 * w1_s0 - dw2_0 * w2_s0))
+    kth0_h = _rod_ktheta_diff(k1, dk, w1_s0, w2_s0, w1_0, w2_0, dw2_0)
 
     c1 = wp.cos(theta1)
     s1 = wp.sin(theta1)
@@ -918,7 +946,7 @@ def _flex1d_chain_phi(deterministic: bool = False):
     dw1_1 = w1_s1 - w1_0
     dw2_1 = w2_s1 - w2_0
     g1_h = k1 * dw1_1 * w2_s1 - k2 * dw2_1 * w1_s1
-    kth1_h = wp.max(0.0, k1 * (w2_s1 * w2_s1 - dw1_1 * w1_s1) + k2 * (w1_s1 * w1_s1 - dw2_1 * w2_s1))
+    kth1_h = _rod_ktheta_diff(k1, dk, w1_s1, w2_s1, w1_0, w2_0, dw2_1)
 
     dtheta = theta1 - theta0 + dpsi_h
     tau_h = 2.0 * kt * dtheta
@@ -969,7 +997,8 @@ def _flex1d_chain_phi(deterministic: bool = False):
     phi += wp.dot(xl0 - xl1, ge0_h) + wp.dot(xl1 - xl2, ge1_h)
 
     # Twist-angle bending stiffness shift & metric (derivative._eff_rod_ktheta_stiff).
-    if flex_rod_has_twist[f] and chain_has_ktheta[worldid, f]:
+    # _rod_ktheta_diff returns exact 0 (with right-hand D_+ wrt dk) when dk == 0 and om0 == 0.
+    if flex_rod_has_twist[f]:
       if dof0 >= 0:
         phi -= lam0_tw * h * kth0_h * (w0_tw + h * a0_tw)
       if dof1 >= 0:
@@ -1228,11 +1257,10 @@ def _rod_bending_survey(
     is_last = flex_rodhinge_map[hingeid + 1][0] != f
   bad_struct = bool(False)
   if is_last:
-    nh_raw = flex_bending[badr]
-    if nh_raw != wp.floor(nh_raw) or int(nh_raw) != h_idx + 1:
+    if flex_bending[badr] != float(h_idx + 1):
       bad_struct = True
 
-  vnum = flex_vertnum[f]
+  vnum_f = float(flex_vertnum[f])
   v0_f = flex_bending[adr + 0]
   v1_f = flex_bending[adr + 1]
   v2_f = flex_bending[adr + 2]
@@ -1244,15 +1272,15 @@ def _rod_bending_survey(
     or v0_f < 0.0
     or v1_f < 0.0
     or v2_f < 0.0
-    or int(v0_f) >= vnum
-    or int(v1_f) >= vnum
-    or int(v2_f) >= vnum
+    or v0_f >= vnum_f
+    or v1_f >= vnum_f
+    or v2_f >= vnum_f
   ):
     bad_struct = True
 
   if flex_rod_is_chain[f]:
     eadr = flex_rod_edgeadr[f]
-    if v3_f >= 0.0:
+    if v3_f != -1.0:
       bad_struct = True
     if not bad_struct:
       ev0 = flex_rodedge_vert[eadr + h_idx]
@@ -1265,7 +1293,7 @@ def _rod_bending_survey(
 
     jnt_exp = flex_rodedge_jnt[eadr + h_idx + 1]
     slot7 = flex_bending[adr + 7]
-    bad_meta = (jnt_exp >= 0 and slot7 != float(jnt_exp)) or (jnt_exp < 0 and slot7 >= 0.0)
+    bad_meta = (jnt_exp >= 0 and slot7 != float(jnt_exp)) or (jnt_exp < 0 and slot7 != -1.0)
     slot9 = flex_bending[adr + 9]
     if flex_rod_is_box[f]:
       if h_idx == 0:
@@ -1291,12 +1319,12 @@ def _rod_bending_survey(
       # Order-independent monotonic flag (0 -> 1).
       wp.atomic_max(survey_out, 5, f, 1)  # kernel_analyzer: ignore[atomic]
   else:
-    if v3_f >= 0.0 and (v3_f != wp.floor(v3_f) or int(v3_f) >= vnum):
+    if v3_f != -1.0 and (v3_f != wp.floor(v3_f) or v3_f < 0.0 or v3_f >= vnum_f):
       bad_struct = True
     if not bad_struct and nefmK > 0:
       va = flex_vertadr[f]
-      nvert = 3 if v3_f < 0.0 else 4
-      v3_g = va + int(v3_f) if v3_f >= 0.0 else -1
+      nvert = 3 if v3_f == -1.0 else 4
+      v3_g = -1 if v3_f == -1.0 else va + int(v3_f)
       verts = wp.vec4i(va + int(v0_f), va + int(v1_f), va + int(v2_f), v3_g)
       for i in range(nvert):
         bi = body_weldid[flex_vertbodyid[verts[i]]]
@@ -1315,16 +1343,16 @@ def _rod_bending_survey(
       # Order-independent monotonic flag (0 -> 1).
       wp.atomic_max(survey_out, 1, f, 1)  # kernel_analyzer: ignore[atomic]
 
-    if v3_f < 0.0:
+    if v3_f == -1.0:
       if flex_rod_edgenum[f] > 0 and (
-        flex_bending[adr + 5] != 0.0 or flex_bending[adr + 7] >= 0.0 or flex_bending[adr + 9] != 0.0
+        flex_bending[adr + 5] != 0.0 or flex_bending[adr + 7] != -1.0 or flex_bending[adr + 9] != 0.0
       ):
         # Order-independent monotonic flag (0 -> 1).
         wp.atomic_max(survey_out, 2, f, 1)  # kernel_analyzer: ignore[atomic]
       if flex_bending[adr + 4] < 0.0 or flex_bending[adr + 6] < 0.0:
         # Order-independent monotonic flag (0 -> 1).
         wp.atomic_max(survey_out, 5, f, 1)  # kernel_analyzer: ignore[atomic]
-    else:
+    elif v3_f >= 0.0:
       if (
         flex_bending[adr + 4] < 0.0 or flex_bending[adr + 5] < 0.0 or flex_bending[adr + 6] < 0.0 or flex_bending[adr + 7] < 0.0
       ):
@@ -1532,7 +1560,6 @@ def accumulate_rod_vjp(
     edge_anchored = wp.zeros((nworld, m.nflexrodedge), dtype=bool)
     eval_chain_ok = wp.zeros((nworld, m.nflex), dtype=bool)
     ref_chain_ok = wp.zeros((nworld, m.nflex), dtype=bool)
-    chain_has_ktheta = wp.zeros((nworld, m.nflex), dtype=bool)
     hinge_dpsi_shift = wp.zeros((nworld, m.nflexrodhinge), dtype=float)
 
     wp.launch(
@@ -1569,7 +1596,6 @@ def accumulate_rod_vjp(
         edge_anchored,
         eval_chain_ok,
         ref_chain_ok,
-        chain_has_ktheta,
         hinge_dpsi_shift,
       ],
     )
@@ -1614,7 +1640,6 @@ def accumulate_rod_vjp(
       (edge_anchored, None),
       (eval_chain_ok, None),
       (ref_chain_ok, None),
-      (chain_has_ktheta, None),
       (hinge_dpsi_shift, None),
       (has_plastic_out_grad, None),
       (adj_plastic_out_arg, None),

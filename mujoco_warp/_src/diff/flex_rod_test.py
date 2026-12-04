@@ -28,6 +28,8 @@ from absl.testing import parameterized
 
 import mujoco_warp as mjw
 from mujoco_warp import test_data
+from mujoco_warp._src import math
+from mujoco_warp._src.diff import flex_rod
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
 from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import EnableBit
@@ -124,6 +126,39 @@ def _central(fn, x0, steps, mask=None):
   return grad
 
 
+@wp.kernel(enable_backward=False)
+def _orthogonals_vjp_kernel(
+  # In:
+  a: wp.array[wp.vec3],
+  u_bar: wp.array[wp.vec3],
+  # Out:
+  u_out: wp.array[wp.vec3],
+  a_bar_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  ai = a[i]
+  ui, _ = math.orthogonals(ai)
+  u_out[i] = ui
+  a_bar_out[i] = flex_rod._adj_orthogonals_u(ai, ui, u_bar[i])
+
+
+@wp.kernel(enable_backward=True)
+def _rod_ktheta_test_kernel(
+  # In:
+  k1: wp.array[float],
+  dk: wp.array[float],
+  w1_s: wp.array[float],
+  w2_s: wp.array[float],
+  w1_0: wp.array[float],
+  w2_0: wp.array[float],
+  # Out:
+  kth_out: wp.array[float],
+):
+  i = wp.tid()
+  dw2 = w2_s[i] - w2_0[i]
+  kth_out[i] = flex_rod._rod_ktheta_diff(k1[i], dk[i], w1_s[i], w2_s[i], w1_0[i], w2_0[i], dw2)
+
+
 def _differentiable_bending(mjm, m, chain_ok=None):
   """Returns (param_mask, zero_mask) for continuous vs fixed/switch flex_bending slots."""
   bend = mjm.flex_bending
@@ -137,12 +172,6 @@ def _differentiable_bending(mjm, m, chain_ok=None):
     if ba < 0:
       continue
     nh = int(bend[ba])
-    has_ktheta = any(
-      bend[ba + 1 + ROD_HINGE_SIZE * h + 5] != 0.0
-      or bend[ba + 1 + ROD_HINGE_SIZE * h + 6] > 0.0
-      or bend[ba + 1 + ROD_HINGE_SIZE * h + 9] != 0.0
-      for h in range(nh)
-    )
     any_ok = True if ok_arr is None else bool(np.any(ok_arr[..., f]))
     any_fb = False if ok_arr is None else bool(np.any(~ok_arr[..., f]))
     for h in range(nh):
@@ -153,7 +182,7 @@ def _differentiable_bending(mjm, m, chain_ok=None):
         param_mask[a + 4] = True
         if any_ok:
           zero_mask[a + 5] = False
-          if has_ktheta:
+          if bend[a + 5] != 0.0 or bend[a + 6] > 0.0:
             param_mask[a + 5] = True
         if any_fb and bend[a + 6] > 0.0:
           zero_mask[a + 6] = False
@@ -840,6 +869,66 @@ class FlexRodDiffTest(parameterized.TestCase):
       xml=_STAR_EQ_XML,
       mutate=lambda m, _d, _do: _edit_bending(m, 1, 5.0),
     ),
+    dict(
+      testcase_name="chain_v3_frac_neg",
+      reason="inconsistent flex_bending hinge header, vertex indices, or mode tags",
+      xml=_BOX_CHAIN_XML,
+      mutate=lambda m, _d, _do: _edit_bending(m, 4, -0.5),
+    ),
+    dict(
+      testcase_name="star_v3_frac_neg_neg_stiff",
+      reason="inconsistent flex_bending hinge header, vertex indices, or mode tags",
+      xml=_STAR_EQ_XML,
+      mutate=lambda m, _d, _do: _edit_bending_many(m, {4: -0.5, 6: -5.0, 8: -3.0}),
+    ),
+    dict(
+      testcase_name="clamped_tail_slot7_frac_neg",
+      reason="inconsistent flex_bending twist-joint or box-section metadata",
+      xml=_CLAMPED_MOUNT_XML,
+      mutate=lambda m, _d, _do: _edit_bending(
+        m,
+        1 + ROD_HINGE_SIZE * (int(np.flatnonzero(m.flex_rodedge_jnt.numpy()[1:] < 0)[0])) + 7,
+        -0.5,
+      ),
+    ),
+    dict(
+      testcase_name="open_centerline_slot7_frac_neg",
+      reason="inconsistent flex_bending twist-joint or box-section metadata",
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
+        <worldbody>
+          <body name="rod_1" pos="0.1 0 1"><inertial pos="0 0 0" mass="0.025" diaginertia="4e-7 4e-7 4e-7"/>
+            <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide"/></body>
+          <body name="rod_2" pos="0.2 0.02 1.01"><inertial pos="0 0 0" mass="0.025" diaginertia="4e-7 4e-7 4e-7"/>
+            <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide"/></body>
+        </worldbody>
+        <deformable>
+          <flex name="rod" dim="1" radius="0.008" body="world rod_1 rod_2" vertex="0 0 1 0 0 0 0 0 0" element="0 1 1 2">
+            <contact selfcollide="none"/><elasticity young="1e5" poisson="0.3" damping="0.02"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      mutate=lambda m, _d, _do: _edit_bending(m, 8, -0.5),
+    ),
+    dict(
+      testcase_name="star_v0_overflow",
+      reason="inconsistent flex_bending hinge header, vertex indices, or mode tags",
+      xml=_STAR_EQ_XML,
+      mutate=lambda m, _d, _do: _edit_bending(m, 1, 1e20),
+    ),
+    dict(
+      testcase_name="star_v3_overflow",
+      reason="inconsistent flex_bending hinge header, vertex indices, or mode tags",
+      xml=_STAR_EQ_XML,
+      mutate=lambda m, _d, _do: _edit_bending(m, 4, 1e20),
+    ),
+    dict(
+      testcase_name="static_parent_twist_body",
+      reason="joints other than flex vertex slide joints and 1D rod twist hinges",
+      mutate=lambda m, _d, _do: _reparent_first_twist(m, 1),
+    ),
   )
   def test_1d_unsupported(
     self, reason, parent="", pin='<pin id="0"/>', world="", edits=None, mutate=None, step_mode="normal", xml=None
@@ -909,6 +998,12 @@ class FlexRodDiffTest(parameterized.TestCase):
     with wp.Tape() as tape2, self.assertRaisesRegex(NotImplementedError, "negative flex_damping"):
       mjw.step(m, d, d_out)
     self.assertEmpty(tape2.launches)
+    # An AdamW-style weight-decay step moves integer index/sentinel slots off integers.
+    m.flex_damping.assign(mjm.flex_damping.astype(np.float32))
+    m.flex_bending.assign((mjm.flex_bending * (1.0 - 1e-3)).astype(np.float32))
+    with wp.Tape() as tape3, self.assertRaisesRegex(NotImplementedError, "inconsistent flex_bending hinge header"):
+      mjw.step(m, d, d_out)
+    self.assertEmpty(tape3.launches)
 
   @parameterized.product(solver=("CG", "NEWTON"), nworld=(1, 2))
   def test_1d_mixed_3d(self, solver, nworld):
@@ -1051,7 +1146,9 @@ class FlexRodDiffTest(parameterized.TestCase):
       <mujoco>
         <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
         <worldbody>
-          <flexcomp name="rod" type="grid" count="5 1 1" spacing="0.1 0.1 0.1" pos="0 0 1" radius="0.01" dim="1" mass="0.1">
+          <flexcomp name="rod" type="direct" dim="1" radius="0.01" mass="0.1"
+                    point="0 0 1  0.1 0 1  0.2 0.03 1.01  0.29 0.08 1.03  0.37 0.15 1.06"
+                    element="0 1  1 2  2 3  3 4">
             <elasticity young="1e5" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
           </flexcomp>
         </worldbody>
@@ -1062,8 +1159,8 @@ class FlexRodDiffTest(parameterized.TestCase):
     rng = np.random.default_rng(101)
     q0 = mjm.qpos0[None].repeat(2, axis=0)
     # World 0 folds vertex 2 back onto pinned vertex 0 (180-deg fold); world 1 stays smooth.
-    q0[0, 0:3], q0[0, 3:6] = 0.0, np.array([-0.2, 0.0, 0.0])
-    q0[0, 6:9], q0[0, 9:12] = np.array([-0.2, 0.1, 0.02]), np.array([-0.15, 0.2, 0.05])
+    q0[0, 0:3], q0[0, 3:6] = 0.0, np.array([-0.2, -0.03, -0.01])
+    q0[0, 6:9], q0[0, 9:12] = np.array([-0.30, 0.02, -0.01]), np.array([-0.33, 0.05, -0.01])
     q0[1] += 0.015 * rng.standard_normal(mjm.nq)
     v0 = 0.2 * rng.standard_normal((2, mjm.nv))
     q0, pl0 = _init_rod_plastic(mjm, q0, v0, perturb_qpos=0.0)
@@ -1090,6 +1187,15 @@ class FlexRodDiffTest(parameterized.TestCase):
     self._assert_grad("folded_w1_qvel", dqvel[1], rollout.fd_input("qvel", 1))
     self._assert_grad("folded_w1_plastic", dpl[1, dir_mask], rollout.fd_input("plastic", 1, mask=dir_mask)[dir_mask])
     self._check_params(rollout, chain_ok=chain_ok)
+    # Check non-folded hinges' kb0 slot 6 individually so k1/kt scale cannot mask it.
+    kb0_idx = [1 + ROD_HINGE_SIZE * h + 6 for h in range(1, 3)]
+    kb0_mask = np.zeros(mjm.flex_bending.size, dtype=bool)
+    kb0_mask[kb0_idx] = True
+    kb0_grad = rollout.grad_param("flex_bending")[kb0_idx]
+    kb0_fd = rollout.fd_param("flex_bending", mask=kb0_mask)[kb0_idx]
+    self.assertGreater(float(np.linalg.norm(kb0_fd)), 1e-4)
+    self._assert_grad("folded_kb0", kb0_grad, kb0_fd)
+    self.assertEqual(float(rollout.grad_param("flex_bending")[1 + 6]), 0.0)
 
   @parameterized.parameters("chain", "ring")
   def test_1d_zero_damping_and_zero_kt_right_hand(self, kind):
@@ -1165,6 +1271,249 @@ class FlexRodDiffTest(parameterized.TestCase):
       r_k.mjc.flex_bending[:] = base_b
       ad_kt0 = float(m_k.flex_bending.grad.numpy()[kt_idx])
       self.assertLess(abs(ad_kt0 - fd_kt0) / abs(fd_kt0), _REL_TOL)
+
+  def test_1d_zero_dk_right_hand(self):
+    """At dk == 0 on a straight circular DER chain, slot 5 matches right-hand C FD D_+."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="Newton" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="grid" count="5 1 1" spacing="0.1 0.1 0.1" pos="0 0 1" radius="0.01" dim="1" mass="0.2">
+            <elasticity young="2e5" poisson="0.3" damping="0.015"/><contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    rng = np.random.default_rng(42)
+    q0 = mjm.qpos0[None] + 0.03 * rng.uniform(-1.0, 1.0, (1, mjm.nq))
+    q0[0, -4:] = [0.0, 0.78, 0.0, 0.78]
+    v0 = rng.uniform(-0.4, 0.4, (1, mjm.nv))
+    v0[0, -4:] = 1.5
+    q0, pl0 = _init_rod_plastic(mjm, q0, v0, perturb_qpos=0.0)
+    # Adjacent edge twist angles 90 deg apart make w1_s^2 - w2_s^2 opposite-sign across each hinge.
+    q0[0, -4:] = [0.0, 1.57, 0.0, 1.57]
+    v0[0, -4:] = 1.5
+    d.qpos.assign(q0.astype(np.float32))
+    d.qvel.assign(v0.astype(np.float32))
+    rollout = _RodRollout(
+      mjm, mjd, m, d, nstep=1, params=("flex_bending", "flex_damping"), perturb=False, plastic=pl0, loss_plastic=True
+    )
+    rollout.backward()
+    self._check_inputs(rollout)
+    self._check_plastic_in(rollout)
+    self._check_params(rollout)
+
+    ad_b = rollout.grad_param("flex_bending")
+    base_b = rollout.mjc.flex_bending.copy()
+    eps = 1e-6
+
+    def _loss_dk(idx, val):
+      rollout.mjc.flex_bending[:] = base_b
+      rollout.mjc.flex_bending[idx] = val
+      return rollout.loss(0)
+
+    nhinge = int(base_b[0])
+    for h in range(nhinge):
+      idx = 1 + ROD_HINGE_SIZE * h + 5
+      self.assertEqual(base_b[idx], 0.0)
+      fd_p = (-3.0 * _loss_dk(idx, 0.0) + 4.0 * _loss_dk(idx, eps) - _loss_dk(idx, 2.0 * eps)) / (2.0 * eps)
+      self.assertGreater(abs(fd_p), 1.0)
+      self.assertLess(abs(ad_b[idx] - fd_p) / abs(fd_p), _REL_TOL)
+    rollout.mjc.flex_bending[:] = base_b
+
+  def test_1d_zero_dk_curved_orthogonal_right_hand(self):
+    """Planar curved circular rod bent orthogonally (om0 . omega_s == 0, dk == 0) matches D_+."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="Newton" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="direct" dim="1" radius="0.01" mass="0.2"
+                    point="0 0 1  0.1 0 1  0.195 0.03 1  0.28 0.08 1  0.35 0.15 1"
+                    element="0 1  1 2  2 3  3 4">
+            <elasticity young="2e5" poisson="0.3" damping="0.015"/><contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    # Rest curve lies in X-Y (om0 = (0, w2_0)); bend purely in X-Z (y = 0, theta = 0) so w2_s = 0.
+    pts_rest = np.array([[0.1, 0.0, 1.0], [0.195, 0.03, 1.0], [0.28, 0.08, 1.0], [0.35, 0.15, 1.0]])
+    pts_xz = np.array([[0.1, 0.0, 1.0], [0.195, 0.0, 1.03], [0.28, 0.0, 1.08], [0.35, 0.0, 1.15]])
+    q0 = mjm.qpos0[None].copy()
+    q0[0, 0:12] = (pts_xz - pts_rest).ravel()
+    q0[0, 12:16] = 0.0
+    rng = np.random.default_rng(7)
+    v0 = np.zeros((1, mjm.nv))
+    v0[0, 0:12] = 0.2 * rng.standard_normal(12)
+    v0[0, 12:16] = [1.5, -1.2, 1.8, -1.4]
+    d.qpos.assign(q0.astype(np.float32))
+    d.qvel.assign(v0.astype(np.float32))
+    rollout = _RodRollout(
+      mjm, mjd, m, d, nstep=1, params=("flex_bending", "flex_damping"), perturb=False, plastic=np.zeros((1, mjm.nplastic))
+    )
+    rollout.backward()
+    om0 = rollout.d[1].flex_rodhinge_om0.numpy()[0]
+    np.testing.assert_array_equal(om0[:, 0], 0.0)
+    self.assertTrue(np.all(om0[:, 1] > 0.1))
+
+    # Smooth state DOFs (X-Z vertex positions and all velocities) match central C FD.
+    xz_mask = np.zeros(mjm.nq, dtype=bool)
+    xz_mask[[0, 2, 3, 5, 6, 8, 9, 11]] = True
+    dq = rollout.d[0].qpos.grad.numpy()[0].astype(np.float64)
+    dv = rollout.d[0].qvel.grad.numpy()[0].astype(np.float64)
+    self._assert_grad("orth_qpos_xz", dq[xz_mask], rollout.fd_input("qpos", 0, mask=xz_mask)[xz_mask])
+    self._assert_grad("orth_qvel", dv, rollout.fd_input("qvel", 0))
+    # Tip vertex Y DOF only touches hinge 2; negative Y steps stay on the ktheta == 0 branch.
+    eps_y = 1e-7
+    q_base = rollout.inputs["qpos"][0].copy()
+    q_m1, q_m2 = q_base.copy(), q_base.copy()
+    q_m1[10] -= eps_y
+    q_m2[10] -= 2.0 * eps_y
+    fd_y_m = (3.0 * rollout.loss(0) - 4.0 * rollout.loss(0, qpos=q_m1) + rollout.loss(0, qpos=q_m2)) / (2.0 * eps_y)
+    self.assertLess(abs(dq[10] - fd_y_m) / abs(fd_y_m), _REL_TOL)
+
+    # Smooth parameters (flex_damping, k1 slot 4, kt slot 8) match central C FD; metadata slots 0.
+    self._assert_grad("orth_damping", rollout.grad_param("flex_damping"), rollout.fd_param("flex_damping", 1e-7))
+    param_mask, zero_mask = _differentiable_bending(rollout.mjc, rollout.m)
+    nhinge = int(rollout.mjc.flex_bending[0])
+    for h in range(nhinge):
+      param_mask[1 + ROD_HINGE_SIZE * h + 5] = False  # dk == 0 sits on the om0 . omega_s == 0 kink
+    ad_b = rollout.grad_param("flex_bending")
+    np.testing.assert_array_equal(ad_b[zero_mask], 0.0)
+    self._assert_grad("orth_k1_kt", ad_b[param_mask], rollout.fd_param("flex_bending", mask=param_mask)[param_mask])
+
+    # Per-hinge slot 5 (dk == 0) matches right-hand 2nd-order C FD D_+.
+    base_b = rollout.mjc.flex_bending.copy()
+    eps = 1e-6
+
+    def _loss_dk(idx, val):
+      rollout.mjc.flex_bending[:] = base_b
+      rollout.mjc.flex_bending[idx] = val
+      return rollout.loss(0)
+
+    for h in range(nhinge):
+      idx = 1 + ROD_HINGE_SIZE * h + 5
+      self.assertEqual(base_b[idx], 0.0)
+      fd_p = (-3.0 * _loss_dk(idx, 0.0) + 4.0 * _loss_dk(idx, eps) - _loss_dk(idx, 2.0 * eps)) / (2.0 * eps)
+      self.assertGreater(abs(fd_p), 0.1)
+      self.assertLess(abs(ad_b[idx] - fd_p) / abs(fd_p), _REL_TOL)
+    rollout.mjc.flex_bending[:] = base_b
+
+  def test_1d_curved_box_orthogonal_smooth(self):
+    """Planar curved box rod bent orthogonally (p1 == -p2, dk != 0) is smooth and matches C FD."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="Newton" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="direct" dim="1" mass="0.2"
+                    point="0 0 1  0.1 0 1  0.195 0.03 1  0.28 0.08 1  0.35 0.15 1"
+                    element="0 1  1 2  2 3  3 4">
+            <elasticity young="2e6" poisson="0.3" damping="0.015" section="box" sectionsize="0.011 0.010"/>
+            <contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    # Rest curve lies in X-Y (om0 = (0, w2_0)); bend purely in X-Z (y = 0, theta = 0) so w2_s = 0.
+    pts_rest = np.array([[0.1, 0.0, 1.0], [0.195, 0.03, 1.0], [0.28, 0.08, 1.0], [0.35, 0.15, 1.0]])
+    pts_xz = np.array([[0.1, 0.0, 1.0], [0.195, 0.0, 1.03], [0.28, 0.0, 1.08], [0.35, 0.0, 1.15]])
+    q0 = mjm.qpos0[None].copy()
+    q0[0, 0:12] = (pts_xz - pts_rest).ravel()
+    q0[0, 12:16] = 0.0
+    rng = np.random.default_rng(7)
+    v0 = np.zeros((1, mjm.nv))
+    v0[0, 0:12] = 0.2 * rng.standard_normal(12)
+    v0[0, 12:16] = [4.0, -3.5, 4.5, -3.8]
+    d.qpos.assign(q0.astype(np.float32))
+    d.qvel.assign(v0.astype(np.float32))
+    rollout = _RodRollout(
+      mjm, mjd, m, d, nstep=1, params=("flex_bending", "flex_damping"), perturb=False, plastic=np.zeros((1, mjm.nplastic))
+    )
+    rollout.backward()
+    om0 = rollout.d[1].flex_rodhinge_om0.numpy()[0]
+    np.testing.assert_array_equal(om0[:, 0], 0.0)
+    self.assertTrue(np.all(om0[:, 1] > 0.1))
+    self.assertTrue(np.all(rollout.d[1].flex_rodedge_ktheta.numpy()[0] > 0.0))
+    self._check_inputs(rollout)
+    self._check_params(rollout)
+
+  def test_1d_tiny_dk_near_zero(self):
+    """Tiny |dk| <= ulp(k1) of both signs preserves the dk term in ktheta on CPU and GPU."""
+    mjm, mjd, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="CG" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="direct" dim="1" radius="0.008" mass="0.1"
+                    point="0 0 1  0.1 0 1  0.2 0 1  0.3 0 1" element="0 1  1 2  2 3">
+            <elasticity young="1e5" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    rng = np.random.default_rng(51)
+    q0 = mjm.qpos0[None].copy()
+    v0 = 0.25 * rng.standard_normal((1, mjm.nv))
+    for j in range(mjm.njnt):
+      scale = 0.02 if mjm.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE else 0.4
+      q0[0, mjm.jnt_qposadr[j]] += scale * rng.standard_normal()
+    q0, pl0 = _init_rod_plastic(mjm, q0, v0, perturb_qpos=0.0)
+    for j in range(mjm.njnt):
+      scale = 0.01 if mjm.jnt_type[j] == mujoco.mjtJoint.mjJNT_SLIDE else 0.2
+      q0[0, mjm.jnt_qposadr[j]] += scale * rng.standard_normal()
+
+    dk_idx = 1 + 5  # hinge 0 dk slot
+    k1 = float(m.flex_bending.numpy()[1 + 4])
+    ulp = float(np.spacing(np.float32(k1)))
+    self.assertLess(5e-11, ulp)
+
+    # Precompute C one-sided D_+ and D_- slopes at dk == 0 (valid across |dk| <= 1e-10).
+    d.qpos.assign(q0.astype(np.float32))
+    d.qvel.assign(v0.astype(np.float32))
+    ref_r = _RodRollout(mjm, mjd, m, d, nstep=1, params=("flex_bending",), perturb=False, plastic=pl0)
+    base_b = ref_r.mjc.flex_bending.copy()
+    eps = 1e-7
+
+    def _loss_dk(val):
+      ref_r.mjc.flex_bending[:] = base_b
+      ref_r.mjc.flex_bending[dk_idx] = val
+      return ref_r.loss(0)
+
+    l0 = _loss_dk(0.0)
+    c_dp = (_loss_dk(eps) - l0) / eps
+    c_dm = (l0 - _loss_dk(-eps)) / eps
+    ref_r.mjc.flex_bending[:] = base_b
+    self.assertGreater(abs(c_dp - c_dm) / abs(c_dp), 0.05)
+
+    for dk_val in (-5e-11, 5e-11, 8.281e-11, 1e-10):
+      with self.subTest(dk=dk_val):
+        _edit_bending(m, dk_idx, float(np.float32(dk_val)))
+        d.qpos.assign(q0.astype(np.float32))
+        d.qvel.assign(v0.astype(np.float32))
+        r = _RodRollout(mjm, mjd, m, d, nstep=1, params=("flex_bending",), perturb=False, plastic=pl0)
+        r.backward()
+        g_dk = float(r.grad_param("flex_bending")[dk_idx])
+        c_ref = c_dp if dk_val > 0.0 else c_dm
+        self.assertLess(abs(g_dk - c_ref) / abs(c_ref), _REL_TOL)
+        self._check_inputs(r)
 
   def test_1d_plasticless_anisotropic_chain(self):
     """Plastic-less anisotropic DER chain (flex_plasticadr == -1) keeps director VJP."""
@@ -1289,7 +1638,7 @@ class FlexRodDiffTest(parameterized.TestCase):
     rollout.mjc.flex_bending[:] = base
 
   def test_1d_mode4_and_multiturn_unwrap(self):
-    """Covers Mode 4 orthogonals director VJP and multi-turn 2*pi dpsi unwrapping."""
+    """Covers Mode 4 orthogonals forward replay (root vertex masked) and multi-turn 2*pi unwrap."""
     # Subtest 1: Mode 4 (orthogonals fallback when root edge is antipodal to qpos0 reference).
     with self.subTest(case="mode4_orthogonals"):
       mjm, mjd, m, d = test_data.fixture(
@@ -1347,11 +1696,156 @@ class FlexRodDiffTest(parameterized.TestCase):
       self._check_plastic_in(r)
       self._check_params(r)
 
+  def test_1d_adj_orthogonals_u(self):
+    """Direct finite-difference check of _adj_orthogonals_u on both |a[1]| < 0.5 and >= 0.5."""
+    rng = np.random.default_rng(313)
+    raw = np.array(
+      [
+        [0.7, 0.2, -0.6],
+        [-0.8, -0.3, 0.5],
+        [-1.0, 0.0, 0.0],
+        [0.3, 0.85, -0.4],
+        [-0.4, -0.8, 0.45],
+      ],
+      dtype=np.float64,
+    )
+    vecs = (raw / np.linalg.norm(raw, axis=1, keepdims=True)).astype(np.float32)
+    ubars = rng.standard_normal(vecs.shape).astype(np.float32)
+
+    u_out = wp.zeros(len(vecs), dtype=wp.vec3)
+    a_bar_out = wp.zeros(len(vecs), dtype=wp.vec3)
+    wp.launch(
+      _orthogonals_vjp_kernel,
+      dim=len(vecs),
+      inputs=[wp.array(vecs, dtype=wp.vec3), wp.array(ubars, dtype=wp.vec3)],
+      outputs=[u_out, a_bar_out],
+    )
+    u_np = u_out.numpy().astype(np.float64)
+    a_bar_np = a_bar_out.numpy().astype(np.float64)
+
+    def _orth_u(a):
+      ref = np.array([0.0, 1.0, 0.0]) if (-0.5 < a[1] < 0.5) else np.array([0.0, 0.0, 1.0])
+      b = ref - a * np.dot(a, ref)
+      return b / np.linalg.norm(b)
+
+    for i, (av, ub) in enumerate(zip(vecs.astype(np.float64), ubars.astype(np.float64))):
+      np.testing.assert_allclose(u_np[i], _orth_u(av), rtol=1e-6, atol=1e-6)
+      fd = _central(lambda x: float(np.dot(ub, _orth_u(x))), av, np.full(3, 1e-7))
+      self.assertGreater(float(np.linalg.norm(fd)), 1e-2)
+      self._assert_grad(f"adj_orthogonals_u[{i}]", a_bar_np[i], fd)
+
+  def test_1d_rod_ktheta_diff(self):
+    """Direct value and reverse-mode FD check of _rod_ktheta_diff across every branch."""
+    # Rows: (label, k1, dk, w1_s, w2_s, w1_0, w2_0, is_kink).
+    cases = [
+      ("gen_pos_dk_pos", 0.007854, 0.0031, 0.7, 0.4, 0.3, 0.5, False),
+      ("gen_pos_dk_neg", 0.007854, -0.0021, 0.5, 0.8, 0.6, 0.4, False),
+      ("gen_neg_dk_pos", 0.007854, 0.0015, -0.5, -0.6, 0.4, 0.5, False),
+      ("gen_neg_dk_neg", 0.007854, -0.0031, 0.8, 0.2, -0.3, 0.2, False),
+      ("dk0_straight_pos", 0.007854, 0.0, 0.7, 0.3, 0.0, 0.0, True),
+      ("dk0_straight_neg", 0.007854, 0.0, 0.3, 0.7, 0.0, 0.0, True),
+      ("dk0_axis_pos", 0.007854, 0.0, 0.65, 0.0, 0.0, 0.3083, True),
+      ("dk0_axis_neg", 0.007854, 0.0, 0.0, 0.65, 0.3083, 0.0, True),
+      ("dk0_nonaxis_pos", 0.007854, 0.0, -0.7, 0.3, 0.3, 0.7, True),
+      ("dk0_nonaxis_neg", 0.007854, 0.0, 0.3, -0.7, 0.7, 0.3, True),
+      ("dk0_dot_pos", 0.007854, 0.0, 0.6, 0.5, 0.4, 0.3, False),
+      ("dk0_dot_neg", 0.007854, 0.0, -0.6, -0.5, 0.4, 0.3, False),
+      ("tiny_str_pos_act", 0.0016085, 1e-12, 0.7, 0.3, 0.0, 0.0, False),
+      ("tiny_str_neg_act", 0.0016085, -1e-12, 0.3, 0.7, 0.0, 0.0, False),
+      ("tiny_str_pos_inact", 0.0016085, 5e-11, 0.3, 0.7, 0.0, 0.0, False),
+      ("tiny_str_neg_inact", 0.0016085, -5e-11, 0.7, 0.3, 0.0, 0.0, False),
+      ("orth_box_pos", 0.007854, 0.003, 0.65, 0.0, 0.0, 0.3083, False),
+      ("orth_box_neg", 0.007854, -0.003, 0.0, 0.65, 0.3083, 0.0, False),
+      ("orth_nonaxis_pos_1e9", 0.007854, 1e-9, -0.7, 0.3, 0.3, 0.7, False),
+      ("orth_nonaxis_neg_1e9", 0.007854, -1e-9, 0.3, -0.7, 0.7, 0.3, False),
+      ("orth_axis_pos_1e12", 0.007854, 1e-12, 0.65, 0.0, 0.0, 0.3083, False),
+      ("orth_axis_neg_1e12", 0.007854, -1e-12, 0.65, 0.0, 0.0, 0.3083, False),
+    ]
+    n = len(cases)
+    k1_arr = wp.array([c[1] for c in cases], dtype=float, requires_grad=True)
+    dk_arr = wp.array([c[2] for c in cases], dtype=float, requires_grad=True)
+    w1s_arr = wp.array([c[3] for c in cases], dtype=float, requires_grad=True)
+    w2s_arr = wp.array([c[4] for c in cases], dtype=float, requires_grad=True)
+    w10_arr = wp.array([c[5] for c in cases], dtype=float, requires_grad=True)
+    w20_arr = wp.array([c[6] for c in cases], dtype=float, requires_grad=True)
+    kth_out = wp.zeros(n, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+      wp.launch(_rod_ktheta_test_kernel, dim=n, inputs=[k1_arr, dk_arr, w1s_arr, w2s_arr, w10_arr, w20_arr], outputs=[kth_out])
+    kth_out.grad.fill_(1.0)
+    tape.backward()
+
+    val_np = kth_out.numpy().astype(np.float64)
+    grads = (
+      k1_arr.grad.numpy().astype(np.float64),
+      dk_arr.grad.numpy().astype(np.float64),
+      w1s_arr.grad.numpy().astype(np.float64),
+      w2s_arr.grad.numpy().astype(np.float64),
+      w10_arr.grad.numpy().astype(np.float64),
+      w20_arr.grad.numpy().astype(np.float64),
+    )
+
+    def _fwd64(k1, dk, w1_s, w2_s, w1_0, w2_0):
+      dw1, dw2 = w1_s - w1_0, w2_s - w2_0
+      return max(0.0, k1 * (w2_s * w2_s - dw1 * w1_s) + (k1 + dk) * (w1_s * w1_s - dw2 * w2_s))
+
+    for i, (label, *_, is_kink) in enumerate(cases):
+      # Use exact float32 inputs promoted to float64 so p1 == -p2 matches device inputs.
+      args = [float(a.numpy()[i]) for a in (k1_arr, dk_arr, w1s_arr, w2s_arr, w10_arr, w20_arr)]
+      k1, dk, w1s, w2s, w10, w20 = args
+      ref_val = _fwd64(*args)
+      with self.subTest(case=label):
+        self.assertAlmostEqual(val_np[i], ref_val, delta=1e-5 * abs(ref_val) + 1e-8)
+        if is_kink:
+          eps_p = 1e-8
+          ref_dk = (_fwd64(k1, eps_p, w1s, w2s, w10, w20) - ref_val) / eps_p
+          self.assertAlmostEqual(grads[1][i], ref_dk, delta=1e-4 * abs(ref_dk) + 1e-7)
+          for idx_arg in (0, 2, 3, 4, 5):
+            self.assertEqual(grads[idx_arg][i], 0.0)
+        else:
+          # Step strictly inside the smooth half-space around in_val != 0.
+          in64 = k1 * (w10 * w1s + w20 * w2s) + dk * (w1s * w1s - (w2s - w20) * w2s)
+          margin = 0.1 * abs(in64)
+          scales = (
+            abs(w10 * w1s + w20 * w2s),
+            abs(w1s * w1s - (w2s - w20) * w2s),
+            abs(k1 * w10 + 2.0 * dk * w1s),
+            abs(k1 * w20 + dk * (w20 - 2.0 * w2s)),
+            abs(k1 * w1s),
+            abs((k1 + dk) * w2s),
+          )
+          for idx_arg, scale in enumerate(scales):
+            step = min(1e-7, margin / max(scale, 1e-12))
+            args_p, args_m = list(args), list(args)
+            args_p[idx_arg] += step
+            args_m[idx_arg] -= step
+            fd = (_fwd64(*args_p) - _fwd64(*args_m)) / (2.0 * step)
+            self.assertAlmostEqual(grads[idx_arg][i], fd, delta=1e-4 * abs(fd) + 1e-7)
+
 
 def _edit_bending(m, index, value):
   arr = m.flex_bending.numpy().copy()
   arr[index] = value
   m.flex_bending.assign(arr)
+
+
+def _edit_bending_many(m, updates):
+  arr = m.flex_bending.numpy().copy()
+  for index, value in updates.items():
+    arr[index] = value
+  m.flex_bending.assign(arr)
+
+
+def _reparent_first_twist(m, parent_id):
+  jtypes = m.jnt_type.numpy()
+  j = int(np.flatnonzero(jtypes == int(mujoco.mjtJoint.mjJNT_HINGE))[0])
+  b = int(m.jnt_bodyid.numpy()[j])
+  pid = m.body_parentid.numpy().copy()
+  rid = m.body_rootid.numpy().copy()
+  pid[b] = parent_id
+  rid[b] = parent_id
+  m.body_parentid.assign(pid)
+  m.body_rootid.assign(rid)
 
 
 if __name__ == "__main__":

@@ -41,11 +41,14 @@ Limits:
     clamp, 3D SNH PSD projection, 3D default-law explicit damper gate (passive._flex_elasticity
     applies the explicit damper force only when kD = flex_damping / timestep > 0, unlike MuJoCo C
     which has no kD > 0 gate), 1D curved-rod PSD clamp, 1D DER ktheta max(0, .), 1D DER dpsi 2*pi
-    unwrapping, and flex_damping == 0 / DER kt == 0 metric/damper gates. The reverse differentiates
-    the exact branch the forward takes at the evaluation point and returns a one-sided derivative
-    on a boundary: specifically, at flex_damping == 0 (all 1D and 3D laws) and DER chain kt == 0,
-    it returns the inward right-hand derivative D_+ while leaving state and non-damping parameter
-    gradients at 0 unaffected.
+    unwrapping, and flex_damping == 0 / DER kt == 0 / DER dk == 0 ktheta gates. The reverse
+    differentiates the exact branch the forward takes at the evaluation point and returns a
+    one-sided derivative on a boundary: specifically, at flex_damping == 0 (all 1D and 3D laws),
+    DER chain kt == 0, and DER chain dk == 0 (where om0 . omega_s == 0, including all straight
+    hinges), it returns the inward right-hand derivative D_+ while leaving state and other
+    parameter gradients at 0 unaffected. On a centerline hinge-pair record at (tc, ts) == (0, 0),
+    the kt = sqrt(tc^2 + ts^2) cone kink returns the symmetric midpoint subgradient
+    (D_+ + D_-) / 2 (dropping d(kt)/d(tc, ts)).
   - For a straight 1D rod (kb0 == 0) with flex_damping > 0, exact rest (|kb| == 0) is an isolated
     point discontinuity of the forward (Wd jumps from isotropic 2 k I at |kb| == 0 to rank-1
     2 k kb kb^T / |kb|^2 for |kb| > 0), so finite differences with respect to qpos are not defined
@@ -71,26 +74,27 @@ Limits:
   - 1D rod flex_bending packs continuous stiffness/curvature slots alongside structural metadata
     (a 1-float nhinge header followed by 10-float hinge records):
       * Open DER chains (flex_rod_is_chain == True): differentiated slots are 4 (k1), 5 (dk, in
-        smooth eval_chain_ok == True mode only; 0 in folded fallback), 6 (kb0, in folded fallback
-        eval_chain_ok == False with kb0 > 0 only; 0 in smooth mode where it only gates has_ktheta),
-        and 8 (kt, right-hand D_+ at kt == 0). The header, slots 0..3 (v0..v2, v3 = -1), slot 7
-        (jnt_id), and slot 9 (box flag/half-width) have zero gradient.
+        smooth eval_chain_ok == True mode only, with right-hand D_+ at dk == 0 where
+        om0 . omega_s == 0, including all straight hinges; 0 in folded fallback), 6 (kb0, in
+        folded fallback eval_chain_ok == False with kb0 > 0 only; 0 in smooth mode), and 8 (kt,
+        right-hand D_+ at kt == 0). The header, slots 0..3 (v0..v2, v3 = -1), slot 7 (jnt_id), and
+        slot 9 (box flag/half-width) have zero gradient.
       * Centerline single-hinge records (flex_rod_is_chain == False, v3 < 0): differentiated slots
         are 4 (k) and 6 (kb0 > 0); header, slots 0..3, and unused slots 5, 7, 8, 9 have zero
         gradient.
       * Centerline hinge-pair records (flex_rod_is_chain == False, v3 >= 0): differentiated slots
-        are 4, 5 (ka, kb), 6, 7 (r0a, r0b > 0), and 8, 9 (tc, ts); header and slots 0..3 have zero
-        gradient.
+        are 4, 5 (ka, kb), 6, 7 (r0a, r0b > 0), and 8, 9 (tc, ts; midpoint subgradient
+        (D_+ + D_-) / 2 at (tc, ts) == (0, 0)); header and slots 0..3 have zero gradient.
     The on-device bending survey rejects non-finite flex_bending, mutated header nhinge,
-    invalid/out-of-CSR or mismatched v0..v3, mismatched DER slot 7 twist-joint indices, slot 9 != 0
-    on circular chains or |slot 9| != flex_rod_box_size[f][1] (or 0) at h == 0 on box chains,
-    non-zero slots 5/9 or slot 7 >= 0 on open single-hinge centerline records, non-positive DER k1
-    or k1 + dk, negative DER kt, and negative bending stiffness or rest curvature (including DER
-    slot 6 < 0). Non-negative DER slot 6 edits, box slot 9 sign flips at h == 0, and box slot 9
-    edits at h > 0 are admitted and match forward. This survey runs when first recorded and on
-    every eager recorded step while flex_bending requires a gradient (not during CUDA graph capture
-    or replay); in-place edits to flex_bending after the first recorded step with
-    requires_grad=False are not re-checked (same cache contract as 3D flex_stiffness).
+    non-integer/out-of-range/out-of-CSR or mismatched v0..v3, mismatched DER slot 7 twist-joint
+    indices, slot 9 != 0 on circular chains or |slot 9| != flex_rod_box_size[f][1] (or 0) at
+    h == 0 on box chains, non-zero slots 5/9 or slot 7 != -1 on open single-hinge centerline
+    records, non-positive DER k1 or k1 + dk, negative DER kt, and negative bending stiffness or
+    rest curvature (including DER slot 6 < 0). Non-negative DER slot 6 edits, box slot 9 sign flips
+    at h == 0, and box slot 9 edits at h > 0 are admitted and match forward. This survey runs when
+    first recorded and on every eager recorded step while flex_bending requires a gradient (not
+    during CUDA graph capture or replay); in-place edits to flex_bending after the first recorded
+    step with requires_grad=False are not re-checked (same cache contract as 3D flex_stiffness).
   - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits,
     gravity compensation, opt.timestep, or twist-hinge jnt_pos / body_ipos written in place after
     the first recorded step are not re-checked and give wrong gradients. Replace the array (or the
@@ -1940,6 +1944,7 @@ _MODEL_REASON_ARRAYS = (
   "jnt_pos",
   "jnt_plasticadr",
   "body_parentid",
+  "body_rootid",
   "body_weldid",
   "body_dofnum",
   "body_simple",
@@ -2369,15 +2374,11 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int, bool, bool]:
     reasons.append("models with zero degrees of freedom (nv == 0)")
 
   jnt_type = h["jnt_type"]
-  jnt_bodyid = h["jnt_bodyid"]
   jnt_qposadr = h["jnt_qposadr"]
   jnt_dofadr = h["jnt_dofadr"]
-  jnt_pos = h["jnt_pos"]
-  body_parentid = h["body_parentid"]
   body_dofnum = h["body_dofnum"]
   body_simple = h["body_simple"]
   body_dofadr = h["body_dofadr"]
-  body_ipos = h["body_ipos"]
   dof_parentid = h["dof_parentid"]
 
   if m.nq != m.nv or not np.array_equal(jnt_qposadr, jnt_dofadr):
@@ -2385,23 +2386,32 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int, bool, bool]:
 
   twist_bodies: set[int] = set()
   bad_joint = False
-  for j in range(len(jnt_type)):
-    jt = int(jnt_type[j])
-    if j in twist_jnts:
-      b = int(jnt_bodyid[j])
-      dof = int(jnt_dofadr[j])
-      if (
-        jt != int(JointType.HINGE)
-        or int(body_dofnum[b]) != 1
-        or int(dof_parentid[dof]) != -1
-        or int(body_weldid[int(body_parentid[b])]) != 0
-        or np.any(jnt_pos[:, j] != 0.0)
-        or np.any(body_ipos[:, b] != 0.0)
-      ):
+  if twist_jnts:
+    jnt_bodyid = h["jnt_bodyid"]
+    jnt_pos = h["jnt_pos"]
+    body_parentid = h["body_parentid"]
+    body_rootid = h["body_rootid"]
+    body_ipos = h["body_ipos"]
+    for j in range(len(jnt_type)):
+      jt = int(jnt_type[j])
+      if j in twist_jnts:
+        b = int(jnt_bodyid[j])
+        dof = int(jnt_dofadr[j])
+        if (
+          jt != int(JointType.HINGE)
+          or int(body_dofnum[b]) != 1
+          or int(dof_parentid[dof]) != -1
+          or int(body_parentid[b]) != 0
+          or int(body_rootid[b]) != b
+          or np.any(jnt_pos[:, j] != 0.0)
+          or np.any(body_ipos[:, b] != 0.0)
+        ):
+          bad_joint = True
+        twist_bodies.add(b)
+      elif jt != int(JointType.SLIDE):
         bad_joint = True
-      twist_bodies.add(b)
-    elif jt != int(JointType.SLIDE):
-      bad_joint = True
+  else:
+    bad_joint = bool(np.any(jnt_type != int(JointType.SLIDE)))
   if bad_joint:
     reasons.append("joints other than flex vertex slide joints and 1D rod twist hinges (rigid bodies)")
   else:
@@ -2947,8 +2957,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
     inputs=[d_out.qpos.grad, adj_qvel, res_qpos, res_qvel, nonfinite],
     outputs=[d.qpos.grad, d.qvel.grad],
   )
-  # Guard avoids zero-sized launch on models without plastic state.
-  if m.nplastic > 0 and d.plastic.grad is not None:
+  if d.plastic.grad is not None:
     wp.launch(_fill_nonfinite_nan, dim=(nworld, m.nplastic), inputs=[nonfinite], outputs=[d.plastic.grad])
 
   # Applied forces enter qfrc_smooth linearly; 3-slider and twist-hinge Jacobians are constant.
