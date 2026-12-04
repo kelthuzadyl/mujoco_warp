@@ -12,37 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Analytic backward for the discrete step of stock 3D flex elasticity.
+"""Analytic backward for the discrete step of stock 1D and 3D flex elasticity.
 
 The discrete step with optional flex edge equalities (EqType.FLEX) solves, per world,
 
-  A(q) a - b(q, v) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v'
+  A(q, p) a - b(q, v, p) - J(q)^T f(q, v, a) = 0,  v' = v + h a,  q' = q + h v',  p' = T(q, p)
 
-with the effective metric A = M + h^2 K(q) + h d D_f(q) and b = f_spring(q) + f_damper(q, v)
-+ qfrc_applied + J_body^T xfrc_applied + const - h K(q) v, where d is flex_damping, (K, D_f) are
-the cached stretch Hessian for 3D elements (passive.flex_hessian), and (J, f) are the regularized
-edge equality forces of constraint.make_constraint / regularize_constraint. The reverse solves the
-symmetric adjoint system H lam = adj_a in _solve_adjoint_system (using the forward's solver:
-matrix-free PCG/CG or Newton Cholesky) and accumulates
-adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) in _accumulate_flex_vjp by
-differentiating one scalar per 3D element and per active edge equality. For 3D stretch, H is not
-the force Jacobian: the default law clamps the tension in H only, and 3D stable Neo-Hookean (SNH)
-elements project H to the PSD cone.
+with the effective metric A = M + h^2 K(q, p) + h max(0, d) D_f(q, p) and b = f_spring(q, p)
++ f_damper(q, v, p) + qfrc_applied + J_body^T xfrc_applied + const - h K(q, p) v, where d is
+flex_damping, (K, D_f) are the cached stretch/bending/torsion Hessians (passive.flex_hessian,
+passive.rod_stencil, passive._eval_rod_chains, derivative._eff_rod_*), (J, f) are the regularized
+edge equality forces of constraint.make_constraint / regularize_constraint, and p = d.plastic
+holds the time-parallel reference directors and unwrapped reference twist angles of open 1D DER
+rod chains (forward._next_rod_twist). The reverse solves the symmetric adjoint system H lam = adj_a
+in _solve_adjoint_system (using the forward's solver: matrix-free PCG/CG or Newton Cholesky) and
+accumulates adj_theta = lam^T (db/dtheta - dA/dtheta a + d(J^T f)/dtheta) + adj_p'^T (dT/dtheta) in
+_accumulate_flex_vjp by differentiating one scalar per 3D element, per 1D rod hinge (in
+diff/flex_rod.py), and per active edge equality. For 3D stretch, H is not the force Jacobian: the
+default law clamps the tension in H only, and 3D stable Neo-Hookean (SNH) elements project H to
+the PSD cone.
 
-Only models whose every moving DOF belongs to a rooted 3-slider body are admitted, so the mass
-matrix, gravity and vertex/body translational Jacobians do not depend on qpos.
+Only models whose every moving DOF belongs to either a rooted 3-slider body or a rooted 1-DOF
+HINGE twist body of an open 1D DER rod chain (with static clamped ends) are admitted, so the mass
+matrix, gravity, and translational/twist-axis Jacobians do not depend on qpos.
 
 Limits:
-  - The 3D tension clamp, 3D PSD projection, and 3D default-law explicit damper gate
-    (passive._flex_elasticity applies the explicit damper force only when
-    kD = flex_damping / timestep > 0, unlike MuJoCo C which has no kD > 0 gate) make the step map
-    piecewise smooth. The reverse differentiates the exact branch the forward takes at the
-    evaluation point and returns a one-sided derivative on a boundary; specifically, at
-    flex_damping == 0, both the default law and SNH return the inward right-hand derivative D_+
-    for flex_damping while leaving state and non-damping parameter gradients at 0 unaffected.
-  - Negative and non-finite flex_damping entries are rejected when first recorded and on every
-    eager recorded step while flex_damping requires a gradient (not during CUDA graph capture or
-    replay); in-place edits with flex_damping.requires_grad=False are not re-checked.
+  - Piecewise-smooth clamps and forward gates make the step map piecewise smooth: the 3D tension
+    clamp, 3D SNH PSD projection, 3D default-law explicit damper gate (passive._flex_elasticity
+    applies the explicit damper force only when kD = flex_damping / timestep > 0, unlike MuJoCo C
+    which has no kD > 0 gate), 1D curved-rod PSD clamp, 1D DER ktheta max(0, .), 1D DER dpsi 2*pi
+    unwrapping, and flex_damping == 0 / DER kt == 0 metric/damper gates. The reverse differentiates
+    the exact branch the forward takes at the evaluation point and returns a one-sided derivative
+    on a boundary: specifically, at flex_damping == 0 (all 1D and 3D laws) and DER chain kt == 0,
+    it returns the inward right-hand derivative D_+ while leaving state and non-damping parameter
+    gradients at 0 unaffected.
+  - For a straight 1D rod (kb0 == 0) with flex_damping > 0, exact rest (|kb| == 0) is an isolated
+    point discontinuity of the forward (Wd jumps from isotropic 2 k I at |kb| == 0 to rank-1
+    2 k kb kb^T / |kb|^2 for |kb| > 0), so finite differences with respect to qpos are not defined
+    at exact rest; the backward differentiates the frozen isotropic branch taken by the forward.
+    Similarly, a folded 180-degree hinge (1 + t0 . t1 <= 0) switches to the centerline single-hinge
+    fallback, whose qpos derivative is singular at the exact fold; and centerline kb0 == 0 /
+    r0 == 0 differentiates the isolated straight-rod branch (0.0), not D_+(kb0 = 0).
+  - Negative and non-finite flex_damping entries are rejected across all flexes when first recorded
+    and on every eager recorded step while flex_damping requires a gradient (not during CUDA graph
+    capture or replay); in-place edits with flex_damping.requires_grad=False are not re-checked.
   - The position derivative of the SNH projection uses the analytic eigensystem of
     passive.snh_project, which is exact only when the element metric is isotropic, flexedge_length0
     is a uniform scale of the rest edge lengths implied by flex_vert0 and flex_size, and the volume
@@ -55,18 +68,42 @@ Limits:
     rejected when first recorded, and on every eager recorded step while flex_stiffness requires a
     gradient (on any model) or flexedge_length0 requires a gradient on an SNH model (not during
     CUDA graph capture or replay). In-place edits outside those cases are not re-checked.
+  - 1D rod flex_bending packs continuous stiffness/curvature slots alongside structural metadata
+    (a 1-float nhinge header followed by 10-float hinge records):
+      * Open DER chains (flex_rod_is_chain == True): differentiated slots are 4 (k1), 5 (dk, in
+        smooth eval_chain_ok == True mode only; 0 in folded fallback), 6 (kb0, in folded fallback
+        eval_chain_ok == False with kb0 > 0 only; 0 in smooth mode where it only gates has_ktheta),
+        and 8 (kt, right-hand D_+ at kt == 0). The header, slots 0..3 (v0..v2, v3 = -1), slot 7
+        (jnt_id), and slot 9 (box flag/half-width) have zero gradient.
+      * Centerline single-hinge records (flex_rod_is_chain == False, v3 < 0): differentiated slots
+        are 4 (k) and 6 (kb0 > 0); header, slots 0..3, and unused slots 5, 7, 8, 9 have zero
+        gradient.
+      * Centerline hinge-pair records (flex_rod_is_chain == False, v3 >= 0): differentiated slots
+        are 4, 5 (ka, kb), 6, 7 (r0a, r0b > 0), and 8, 9 (tc, ts); header and slots 0..3 have zero
+        gradient.
+    The on-device bending survey rejects non-finite flex_bending, mutated header nhinge,
+    invalid/out-of-CSR or mismatched v0..v3, mismatched DER slot 7 twist-joint indices, slot 9 != 0
+    on circular chains or |slot 9| != flex_rod_box_size[f][1] (or 0) at h == 0 on box chains,
+    non-zero slots 5/9 or slot 7 >= 0 on open single-hinge centerline records, non-positive DER k1
+    or k1 + dk, negative DER kt, and negative bending stiffness or rest curvature (including DER
+    slot 6 < 0). Non-negative DER slot 6 edits, box slot 9 sign flips at h == 0, and box slot 9
+    edits at h > 0 are admitted and match forward. This survey runs when first recorded and on
+    every eager recorded step while flex_bending requires a gradient (not during CUDA graph capture
+    or replay); in-place edits to flex_bending after the first recorded step with
+    requires_grad=False are not re-checked (same cache contract as 3D flex_stiffness).
   - The model gate is cached per array identity: joint stiffness, damping, friction loss, limits,
-    gravity compensation, or opt.timestep written in place after the first recorded step are not
-    re-checked and give wrong gradients. Replace the array (or the Model) instead.
+    gravity compensation, opt.timestep, or twist-hinge jnt_pos / body_ipos written in place after
+    the first recorded step are not re-checked and give wrong gradients. Replace the array (or the
+    Model) instead.
   - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
     respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
   - With default opt.run_qacc_smooth=True and SolverType.NEWTON, worlds with no active equality
-    rows (nefc == 0) solve the forward via iteration-capped PCG (eff_solve) while the backward
-    linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are accurate only once
-    opt.iterations converges the forward (forward OverflowType.ITERATIONS clear), or with
-    opt.run_qacc_smooth=False so both forward and backward use direct Newton Cholesky.
+    rows (nefc == 0) solve the forward via iteration-capped PCG / exact rod Cholesky (eff_solve)
+    while the backward linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are
+    accurate only once opt.iterations converges the forward (forward OverflowType.ITERATIONS clear),
+    or with opt.run_qacc_smooth=False so both forward and backward use direct Newton Cholesky.
   - During CUDA graph capture diff skips step_supported, so a model captured cold without an eager
-    recorded step is not checked by the model, stiffness, or damping gate.
+    recorded step is not checked by the model, stiffness, damping, or bending gate.
   - Backward scratch buffers and solver workspaces are allocated inline on device.
 """
 
@@ -80,6 +117,7 @@ import warp as wp
 from mujoco_warp._src import constraint
 from mujoco_warp._src import derivative
 from mujoco_warp._src import diff
+from mujoco_warp._src import math
 from mujoco_warp._src import passive
 from mujoco_warp._src import smooth
 from mujoco_warp._src import solver
@@ -137,13 +175,14 @@ _SNH_VOLUME_TOL = 1.0e-4
 
 _PARAMETER_FIELDS = (
   "flex_stiffness",
+  "flex_bending",
   "flex_damping",
   "flexedge_length0",
   "eq_solref",
   "eq_solimp",
 )
-_STEP_IN_FIELDS = ("qpos", "qvel")
-_STEP_OUT_FIELDS = ("qpos", "qvel", "qacc")
+_STEP_IN_FIELDS = ("qpos", "qvel", "plastic")
+_STEP_OUT_FIELDS = ("qpos", "qvel", "qacc", "plastic")
 _USER_FIELDS = ("qfrc_applied", "xfrc_applied")
 _KINEMATICS_OUT_FIELDS = ("site_xpos", "xpos", "xquat")
 _UNSUPPORTED_USER_FIELDS = ("ctrl", "mocap_pos", "mocap_quat")
@@ -167,7 +206,7 @@ vec9 = vec9f
 
 
 @wp.func
-def _rows4(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> mat43:
+def rows4(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> mat43:
   return mat43(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2])
 
 
@@ -700,7 +739,7 @@ def _phi_snh(
   U, sigma_c, V = _svd_frozen(_grad_increment(g_c, grad0_c, grad1_c, grad2_c))
   UT = wp.transpose(U)
   VT = wp.transpose(V)
-  r = _edges(_rows4(wp.vec3(0.0, 0.0, 0.0), VT * rest0, VT * rest1, VT * rest2))
+  r = _edges(rows4(wp.vec3(0.0, 0.0, 0.0), VT * rest0, VT * rest1, VT * rest2))
 
   # projected Hessian form at the frozen position: effective metric, shift, and Rayleigh damper.
   # The deformation gradient is linear in k23, so the singular values scale and the frame is fixed.
@@ -786,7 +825,7 @@ def _elem_rows(
   worldid: int,
   verts: wp.vec4i,
 ) -> mat43:
-  return _rows4(vec[worldid, verts[0]], vec[worldid, verts[1]], vec[worldid, verts[2]], vec[worldid, verts[3]])
+  return rows4(vec[worldid, verts[0]], vec[worldid, verts[1]], vec[worldid, verts[2]], vec[worldid, verts[3]])
 
 
 # The element kernels are separate modules: a model compiles only the law it uses.
@@ -1175,24 +1214,43 @@ def _write_input_adjoints(
 
 
 @wp.kernel(enable_backward=False)
-def _slide_kinematics_vjp(
+def _kinematics_vjp(
   # Model:
   nsite: int,
+  jnt_type: wp.array[int],
   jnt_qposadr: wp.array[int],
   jnt_bodyid: wp.array[int],
   site_bodyid: wp.array[int],
   body_subtreenum: wp.array[int],
   # Data in:
+  xquat_in: wp.array2d[wp.quat],
+  xanchor_in: wp.array2d[wp.vec3],
   xaxis_in: wp.array2d[wp.vec3],
+  site_xpos_in: wp.array2d[wp.vec3],
   # In:
   adj_xpos: wp.array2d[wp.vec3],
+  adj_xquat: wp.array2d[wp.quat],
   adj_site_xpos: wp.array2d[wp.vec3],
   # Out:
   res_qpos_out: wp.array2d[float],
 ):
-  """Maps body and site position cotangents to slide-joint qpos cotangents."""
+  """Maps body pose and site position cotangents to slide and twist-hinge qpos cotangents."""
   worldid, jntid = wp.tid()
   bodyid = jnt_bodyid[jntid]
+  axis = xaxis_in[worldid, jntid]
+  if jnt_type[jntid] == JointType.HINGE:
+    grad_q = float(0.0)
+    if adj_xquat:
+      aq = adj_xquat[worldid, bodyid]
+      dq = 0.5 * math.mul_quat(wp.quat(0.0, axis[0], axis[1], axis[2]), xquat_in[worldid, bodyid])
+      grad_q += aq[0] * dq[0] + aq[1] * dq[1] + aq[2] * dq[2] + aq[3] * dq[3]
+    if adj_site_xpos:
+      anchor = xanchor_in[worldid, jntid]
+      for siteid in range(nsite):
+        if site_bodyid[siteid] == bodyid:
+          grad_q += wp.dot(adj_site_xpos[worldid, siteid], wp.cross(axis, site_xpos_in[worldid, siteid] - anchor))
+    res_qpos_out[worldid, jnt_qposadr[jntid]] += grad_q
+    return
   subtree_end = bodyid + body_subtreenum[bodyid]
   force = wp.vec3(0.0)
   if adj_xpos:
@@ -1203,11 +1261,11 @@ def _slide_kinematics_vjp(
       sb = site_bodyid[siteid]
       if sb >= bodyid and sb < subtree_end:
         force += adj_site_xpos[worldid, siteid]
-  res_qpos_out[worldid, jnt_qposadr[jntid]] += wp.dot(force, xaxis_in[worldid, jntid])
+  res_qpos_out[worldid, jnt_qposadr[jntid]] += wp.dot(force, axis)
 
 
 @wp.kernel(enable_backward=False)
-def _slide_xfrc_vjp(
+def _xfrc_vjp(
   # Model:
   body_weldid: wp.array[int],
   body_dofnum: wp.array[int],
@@ -1219,7 +1277,7 @@ def _slide_xfrc_vjp(
   # Out:
   adj_xfrc_applied_out: wp.array2d[wp.spatial_vector],
 ):
-  """Maps solve cotangent lam to body xfrc_applied cotangents for rooted 3-slider bodies."""
+  """Maps solve cotangent lam to body xfrc_applied cotangents for 3-slider and twist bodies."""
   worldid, bodyid = wp.tid()
   weldid = body_weldid[bodyid]
   dofnum = body_dofnum[weldid]
@@ -1227,10 +1285,14 @@ def _slide_xfrc_vjp(
     return
   dofadr = body_dofadr[weldid]
   force = wp.vec3(0.0)
+  torque = wp.vec3(0.0)
   for k in range(dofnum):
-    force += lam[worldid, dofadr + k] * wp.spatial_bottom(cdof_in[worldid, dofadr + k])
+    lam_k = lam[worldid, dofadr + k]
+    cdof_k = cdof_in[worldid, dofadr + k]
+    torque += lam_k * wp.spatial_top(cdof_k)
+    force += lam_k * wp.spatial_bottom(cdof_k)
   # xfrc_applied stores force followed by torque, unlike motion-space spatial vectors.
-  adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, wp.vec3(0.0))
+  adj_xfrc_applied_out[worldid, bodyid] += wp.spatial_vector(force, torque)
 
 
 @wp.kernel(enable_backward=False)
@@ -1705,7 +1767,7 @@ def _cg_constrained_solve(
   efm_con, flex_scratch = derivative.eff_mul_m_scratch(m, d_bwd)
 
   solver.launch_inertia_scale(m, d_bwd.M, inertia_scale)
-  tw_diag = wp.empty((nworld, nv), dtype=float) if m.nefmdof > 0 else None
+  tw_diag = wp.empty((nworld, nv), dtype=float) if (m.nefmdof > 0 or m.nflexrodedge > 0) else None
   if tw_diag is not None:
     derivative.eff_prec_fold(m, d_bwd, tw_diag=tw_diag)
   solve_ld_scratch = (
@@ -1831,6 +1893,7 @@ def _solve_adjoint_system(
 # here so cache keys, per-array weakref validation, and gate reads cannot drift apart.
 _MODEL_REASON_SCALARS = (
   "nflex",
+  "nq",
   "nv",
   "neq",
   "nu",
@@ -1838,6 +1901,8 @@ _MODEL_REASON_SCALARS = (
   "ntendon",
   "nplastic",
   "nmocap",
+  "nflexrodhinge",
+  "nflexrodedge",
   "has_non_simple_flex",
   "has_flex_passive",
   "has_flex_edge_stiff_damp",
@@ -1849,17 +1914,38 @@ _MODEL_REASON_ARRAYS = (
   "flex_dim",
   "flex_interp",
   "flex_simple",
+  "flex_rigid",
   "flex_passive",
   "flex_edgestiffness",
   "flex_edgedamping",
   "flex_edgeequality",
+  "flex_stiffnessadr",
+  "flex_bendingadr",
+  "flex_vertadr",
+  "flex_vertbodyid",
   "flex_plasticadr",
   "flex_plasticmode",
+  "flex_rod_is_chain",
+  "flex_rod_has_twist",
+  "flex_rod_root_clamped",
+  "flex_rod_tail_clamped",
+  "flex_rod_edgeadr",
+  "flex_rod_edgenum",
+  "flex_rodedge_vert",
+  "flex_rodedge_jnt",
   "jnt_type",
+  "jnt_bodyid",
+  "jnt_qposadr",
+  "jnt_dofadr",
+  "jnt_pos",
+  "jnt_plasticadr",
+  "body_parentid",
+  "body_weldid",
   "body_dofnum",
   "body_simple",
-  "dof_parentid",
   "body_dofadr",
+  "body_ipos",
+  "dof_parentid",
   "eq_type",
   "eq_flex_adr",
   "eq_obj1id",
@@ -1894,7 +1980,7 @@ _DAMPING_SURVEY_SCALARS = ("nflex",)
 _DAMPING_SURVEY_ARRAYS = ("flex_damping",)
 
 
-class _HostArrays:
+class HostArrays:
   """Lazy `.numpy()` reader restricted to a declared tuple of keyed Model array fields."""
 
   def __init__(self, m: Model, allowed: tuple[str, ...]):
@@ -1915,14 +2001,14 @@ class _HostArrays:
     return arr
 
 
-def _cache_key(m: Model, scalars: tuple[str, ...], arrays: tuple[str, ...]) -> tuple[int, ...]:
+def cache_key(m: Model, scalars: tuple[str, ...], arrays: tuple[str, ...]) -> tuple[int, ...]:
   return (
     *(int(vars(m)[name]) for name in scalars),
     *(id(vars(m)[name]) for name in arrays),
   )
 
 
-def _cache_refs(
+def cache_refs(
   m: Model, arrays: tuple[str, ...], cache: dict[tuple[int, ...], _T], key: tuple[int, ...]
 ) -> tuple[weakref.ReferenceType[wp.array], ...]:
   def _evict(_ref, _cache=cache, _key=key):
@@ -1931,7 +2017,7 @@ def _cache_refs(
   return tuple(weakref.ref(vars(m)[name], _evict) for name in arrays)
 
 
-def _refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.ReferenceType[wp.array], ...]) -> bool:
+def refs_match(m: Model, arrays: tuple[str, ...], refs: tuple[weakref.ReferenceType[wp.array], ...]) -> bool:
   return all(ref() is vars(m)[name] for ref, name in zip(refs, arrays))
 
 
@@ -2202,7 +2288,7 @@ def _stiffness_survey(m: Model) -> tuple[bool, float, float, float, bool, bool]:
 # dataclasses.replace(m) shallow copies hit without retaining models or their device buffers.
 _SUPPORTED_CACHE: dict[
   tuple[int, ...],
-  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...], int, int],
+  tuple[tuple[weakref.ReferenceType[wp.array], ...], tuple[str, ...], int, int, bool, bool],
 ] = {}
 _STIFFNESS_CACHE: dict[
   tuple[int, ...],
@@ -2218,30 +2304,45 @@ _TIMESTEP_CACHE: dict[
 ] = {}
 
 
-def _model_reasons(m: Model) -> tuple[list[str], int, int]:
+def _flex_rod():
+  """Imports diff.flex_rod lazily so non-rod users avoid loading its kernels at import time."""
+  from mujoco_warp._src.diff import flex_rod
+
+  return flex_rod
+
+
+def _model_reasons(m: Model) -> tuple[list[str], int, int, bool, bool]:
   """Inspects the fixed model structure and caches the verdict per array identity.
 
-  Array contents are read once per model: joint stiffness, damping, friction loss, limits or
-  gravity compensation edited in place after the first recorded step are not re-checked. Option
-  flags and flex_stiffness are checked in step_supported.
+  Array contents are read once per model: joint stiffness, damping, friction loss, limits,
+  gravity compensation, or twist-hinge jnt_pos / body_ipos edited in place after the first
+  recorded step are not re-checked. Option flags, flex_stiffness, and flex_bending are checked in
+  step_supported.
 
-  Returns (reasons, need_rows, need_nnz) where need_rows/need_nnz are the total flex edge equality
-  constraint rows and Jacobian nonzeros across all EqType.FLEX records.
+  Returns (reasons, need_rows, need_nnz, has_centerline_rod, has_chain_rod) where need_rows and
+  need_nnz are the total flex edge equality constraint rows and Jacobian nonzeros across all
+  EqType.FLEX records.
   """
-  key = _cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
+  key = cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
   cached = _SUPPORTED_CACHE.get(key)
-  if cached is not None and _refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
+  if cached is not None and refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
     if not cached[1] or m.flex_dim.device.is_capturing:
-      return list(cached[1]), cached[2], cached[3]
+      return list(cached[1]), cached[2], cached[3], cached[4], cached[5]
 
-  h = _HostArrays(m, _MODEL_REASON_ARRAYS)
+  h = HostArrays(m, _MODEL_REASON_ARRAYS)
   reasons = []
+  has_centerline_rod = False
+  has_chain_rod = False
+  body_weldid = h["body_weldid"]
+  twist_jnts: set[int] = set()
+  expected_plastic = 0
+
   if m.nflex == 0:
     reasons.append("the discrete integrator without a flex")
   else:
     flex_dim = h["flex_dim"]
-    if np.any(flex_dim != 3):
-      reasons.append("flexes with dimension other than 3 (1D rods and 2D shells)")
+    if np.any((flex_dim != 1) & (flex_dim != 3)):
+      reasons.append("flexes with dimension other than 1 or 3 (2D shells)")
     if np.any(h["flex_interp"] != 0):
       reasons.append("interpolated flexes")
     if m.has_non_simple_flex or not np.all(h["flex_simple"]):
@@ -2253,19 +2354,69 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
     flex_eq = h["flex_edgeequality"]
     if np.any((flex_eq != 0) & (flex_eq != 1)):
       reasons.append("flex strain equality constraints")
-    if np.any(h["flex_plasticadr"] >= 0) or np.any(h["flex_plasticmode"] != 0):
-      reasons.append("flex plasticity")
+    if (
+      np.any(flex_dim == 1)
+      or m.nflexrodhinge > 0
+      or m.nflexrodedge > 0
+      or m.nplastic > 0
+      or np.any(h["flex_plasticmode"] != 0)
+      or np.any(h["flex_plasticadr"] >= 0)
+      or np.any(h["flex_rod_has_twist"])
+    ):
+      rod_reasons, twist_jnts, expected_plastic, has_centerline_rod, has_chain_rod = _flex_rod().rod_model_reasons(m, h)
+      reasons.extend(rod_reasons)
   if m.nv == 0:
     reasons.append("models with zero degrees of freedom (nv == 0)")
-  if np.any(h["jnt_type"] != JointType.SLIDE):
-    reasons.append("joints other than the slide joints of flex vertex bodies (rigid bodies)")
+
+  jnt_type = h["jnt_type"]
+  jnt_bodyid = h["jnt_bodyid"]
+  jnt_qposadr = h["jnt_qposadr"]
+  jnt_dofadr = h["jnt_dofadr"]
+  jnt_pos = h["jnt_pos"]
+  body_parentid = h["body_parentid"]
+  body_dofnum = h["body_dofnum"]
+  body_simple = h["body_simple"]
+  body_dofadr = h["body_dofadr"]
+  body_ipos = h["body_ipos"]
+  dof_parentid = h["dof_parentid"]
+
+  if m.nq != m.nv or not np.array_equal(jnt_qposadr, jnt_dofadr):
+    reasons.append("models with nq != nv or non-identity qpos/dof mapping")
+
+  twist_bodies: set[int] = set()
+  bad_joint = False
+  for j in range(len(jnt_type)):
+    jt = int(jnt_type[j])
+    if j in twist_jnts:
+      b = int(jnt_bodyid[j])
+      dof = int(jnt_dofadr[j])
+      if (
+        jt != int(JointType.HINGE)
+        or int(body_dofnum[b]) != 1
+        or int(dof_parentid[dof]) != -1
+        or int(body_weldid[int(body_parentid[b])]) != 0
+        or np.any(jnt_pos[:, j] != 0.0)
+        or np.any(body_ipos[:, b] != 0.0)
+      ):
+        bad_joint = True
+      twist_bodies.add(b)
+    elif jt != int(JointType.SLIDE):
+      bad_joint = True
+  if bad_joint:
+    reasons.append("joints other than flex vertex slide joints and 1D rod twist hinges (rigid bodies)")
   else:
-    dofnum = h["body_dofnum"]
-    moving = dofnum > 0
-    simple = h["body_simple"][moving] == 2
-    rooted = h["dof_parentid"][h["body_dofadr"][moving]] == -1
-    if not (np.all(dofnum[moving] == 3) and np.all(simple) and np.all(rooted)):
+    moving_bad = False
+    for b in range(len(body_dofnum)):
+      dn = int(body_dofnum[b])
+      if dn == 0 or b in twist_bodies:
+        continue
+      if dn != 3 or int(body_simple[b]) != 2 or int(dof_parentid[int(body_dofadr[b])]) != -1:
+        moving_bad = True
+    if moving_bad:
       reasons.append("moving bodies that are not free-standing 3-slider bodies")
+  if twist_bodies and any(int(body_weldid[b]) in twist_bodies and b not in twist_bodies for b in range(len(body_weldid))):
+    reasons.append("bodies welded to a 1D rod twist-hinge body")
+
   if m.nu or m.na:
     reasons.append("actuators")
   if m.ntendon:
@@ -2282,8 +2433,10 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
       flex_ids = h["eq_obj1id"][h["eq_flex_adr"]]
       need_rows = int(np.sum(h["flex_efcnum"][flex_ids]))
       need_nnz = int(np.sum(h["flex_efcnnz"][flex_ids]))
-  if m.nplastic:
-    reasons.append("plasticity")
+  if np.any(h["jnt_plasticadr"] >= 0):
+    reasons.append("joint plasticity")
+  if m.nplastic != expected_plastic:
+    reasons.append("plasticity other than 1D DER rod reference frames")
   if m.has_fluid:
     reasons.append("fluid forces")
   if m.flg_adhesion:
@@ -2301,9 +2454,9 @@ def _model_reasons(m: Model) -> tuple[list[str], int, int]:
   if np.any(h["dof_frictionloss"] != 0.0):
     reasons.append("joint friction loss")
 
-  refs = _cache_refs(m, _MODEL_REASON_ARRAYS, _SUPPORTED_CACHE, key)
-  _SUPPORTED_CACHE[key] = (refs, tuple(reasons), need_rows, need_nnz)
-  return reasons, need_rows, need_nnz
+  refs = cache_refs(m, _MODEL_REASON_ARRAYS, _SUPPORTED_CACHE, key)
+  _SUPPORTED_CACHE[key] = (refs, tuple(reasons), need_rows, need_nnz, has_centerline_rod, has_chain_rod)
+  return reasons, need_rows, need_nnz, has_centerline_rod, has_chain_rod
 
 
 def _stiffness_reasons(m: Model) -> list[str]:
@@ -2314,9 +2467,9 @@ def _stiffness_reasons(m: Model) -> list[str]:
   gradient on an SNH model, reading back six scalars per flex. Otherwise it runs once per array
   identity; during CUDA graph capture it returns the cached verdict.
   """
-  key = _cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
+  key = cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
-  if cached is not None and _refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
+  if cached is not None and refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
     cached_reasons = cached[1]
     if m.flex_stiffness.device.is_capturing:
       return list(cached_reasons)
@@ -2346,7 +2499,7 @@ def _stiffness_reasons(m: Model) -> list[str]:
       "stable Neo-Hookean elements whose flex_stiffness[..., 23] volume factor differs from 1 / det(rest0, "
       f"rest1, rest2) (relative deviation {k23_dev:.1e}); k23 is tied to the rest shape in passive.snh_project"
     )
-  refs = _cache_refs(m, _STIFFNESS_SURVEY_ARRAYS, _STIFFNESS_CACHE, key)
+  refs = cache_refs(m, _STIFFNESS_SURVEY_ARRAYS, _STIFFNESS_CACHE, key)
   _STIFFNESS_CACHE[key] = (refs, tuple(reasons))
   return reasons
 
@@ -2360,9 +2513,9 @@ def _damping_reasons(m: Model) -> list[str]:
   """
   if m.nflex == 0:
     return []
-  key = _cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
+  key = cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
   cached = _DAMPING_CACHE.get(key)
-  if cached is not None and _refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):
+  if cached is not None and refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):
     cached_reasons = cached[1]
     if m.flex_damping.device.is_capturing:
       return list(cached_reasons)
@@ -2386,7 +2539,7 @@ def _damping_reasons(m: Model) -> list[str]:
     reasons.append("non-finite flex_damping")
   if out[1] != 0:
     reasons.append("negative flex_damping")
-  refs = _cache_refs(m, _DAMPING_SURVEY_ARRAYS, _DAMPING_CACHE, key)
+  refs = cache_refs(m, _DAMPING_SURVEY_ARRAYS, _DAMPING_CACHE, key)
   _DAMPING_CACHE[key] = (refs, tuple(reasons))
   return reasons
 
@@ -2431,18 +2584,22 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
     if any(_shares_memory(vars(d)[name], vars(d_out)[out]) for out in _STEP_OUT_FIELDS):
       return (f"step() differentiation requires distinct state buffers; input {name} aliases output state",)
   if m.opt.integrator != IntegratorType.DISCRETE:
-    return ("step() differentiation supports only IntegratorType.DISCRETE with stock 3D flexes",)
+    return ("step() differentiation supports only IntegratorType.DISCRETE with stock 1D and 3D flexes",)
 
-  reasons, need_rows, need_nnz = _model_reasons(m)
+  reasons, need_rows, need_nnz, _has_centerline_rod, _has_chain_rod = _model_reasons(m)
   if not reasons:
     reasons = _stiffness_reasons(m)
     reasons.extend(_damping_reasons(m))
     reasons.extend(_timestep_reasons(m))
+    if m.nflexrodhinge > 0:
+      reasons.extend(_flex_rod().bending_reasons(m))
   # Option flags can change between steps and are never cached.
   if m.opt.disableflags & (DisableBit.SPRING | DisableBit.DAMPER):
     reasons.append("disabled springs or dampers")
   if m.opt.enableflags & EnableBit.SLEEP:
     reasons.append("sleep")
+  if m.opt.enableflags & EnableBit.IPC:
+    reasons.append("IPC")
   if m.opt.solver not in (SolverType.CG, SolverType.NEWTON):
     reasons.append("solvers other than CG and NEWTON")
   if m.opt.iterations <= 0:
@@ -2481,20 +2638,27 @@ def step_supported(m: Model, d: Data, d_out: Data | None = None) -> tuple[str, .
   if inputs:
     reasons.append("input gradients for " + ", ".join(inputs))
   if reasons:
-    return ("step() with the discrete integrator supports only stock 3D flexes and not: " + "; ".join(reasons),)
+    return ("step() with the discrete integrator supports only stock 1D and 3D flexes and not: " + "; ".join(reasons),)
   return ()
 
 
 @event_scope
 def _accumulate_flex_vjp(
   m: Model,
+  d: Data,
+  d_out: Data,
   d_bwd: Data,
+  lam: wp.array,
   xvel: wp.array,
   xlam: wp.array,
   xacc: wp.array,
   has_eq: bool,
+  has_centerline_rod: bool,
+  has_chain_rod: bool,
   adj_xpos: wp.array,
   adj_xvel: wp.array,
+  res_qpos: wp.array,
+  res_qvel: wp.array,
 ):
   """Accumulates local flex-law and edge-equality residual VJPs into state/param grads."""
   nworld = d_bwd.nworld
@@ -2563,6 +2727,24 @@ def _accumulate_flex_vjp(
       ]
       diff.launch_vjp(_flex3d_phi_snh(det_atomics), (nworld, m.nflexelem), snh_pairs, [phi_elem], [phi_elem.grad])
 
+  if has_centerline_rod or has_chain_rod:
+    _flex_rod().accumulate_rod_vjp(
+      m,
+      d,
+      d_out,
+      d_bwd,
+      lam,
+      xvel,
+      xlam,
+      xacc,
+      has_centerline_rod,
+      has_chain_rod,
+      adj_xpos,
+      adj_xvel,
+      res_qpos,
+      res_qvel,
+    )
+
   if has_eq:
     solref_grad = m.eq_solref.grad if m.eq_solref.requires_grad else None
     solimp_grad = m.eq_solimp.grad if m.eq_solimp.requires_grad else None
@@ -2590,15 +2772,29 @@ def _accumulate_flex_vjp(
     diff.launch_vjp(_flex_eq_phi(det_atomics), (nworld, m.eq_flex_adr.size, m.nflexedge), eq_pairs, [phi_eq], [phi_eq.grad])
 
 
+def _rod_flags(m: Model) -> tuple[bool, bool]:
+  """Returns (has_centerline_rod, has_chain_rod) without host sync during CUDA graph capture."""
+  if m.nflexrodhinge == 0:
+    return False, False
+  key = cache_key(m, _MODEL_REASON_SCALARS, _MODEL_REASON_ARRAYS)
+  cached = _SUPPORTED_CACHE.get(key)
+  if cached is not None and refs_match(m, _MODEL_REASON_ARRAYS, cached[0]):
+    return cached[4], cached[5]
+  if m.flex_dim.device.is_capturing:
+    return True, m.nflexrodedge > 0
+  _reasons, _need_rows, _need_nnz, has_centerline_rod, has_chain_rod = _model_reasons(m)
+  return has_centerline_rod, has_chain_rod
+
+
 @event_scope
 def step_backward(m: Model, d: Data, d_out: Data | None = None):
   """Maps d_out state gradients to d and to supported flex/equality parameters.
 
-  Reads d.qpos, d.qvel, d.eq_active and d_out.qacc. Position-dependent quantities are recomputed
-  from d on inline scratch storage, so d_out may have been refreshed by fwd_kinematics since the
-  step. On SNH flexes, flexedge_length0 (up to a uniform scale) and flex_stiffness[..., 23] are
-  tied to the rest shape; flexedge_length0 is freely differentiable per edge on default-law flexes
-  and EqType.FLEX equalities.
+  Reads d.qpos, d.qvel, d.plastic, d.eq_active and d_out.qacc. Position-dependent quantities are
+  recomputed from d on inline scratch storage, so d_out may have been refreshed by fwd_kinematics
+  since the step. On SNH flexes, flexedge_length0 (up to a uniform scale) and
+  flex_stiffness[..., 23] are tied to the rest shape; flexedge_length0 is freely differentiable per
+  edge on default-law flexes and EqType.FLEX equalities.
 
   Body and site poses of d_out are step outputs computed before integration, as for the other
   integrators: their gradients map to d.qpos through the kinematics at d.qpos and are consumed.
@@ -2619,6 +2815,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
   if d_out is None or d_out is d:
     raise NotImplementedError("step() differentiation requires distinct input and output Data; in-place is unsupported")
   nworld, nv = d.nworld, m.nv
+  has_centerline_rod, has_chain_rod = _rod_flags(m)
   has_eq = bool(m.eq_flex_adr.size and d.njmax > 0 and not (m.opt.disableflags & (DisableBit.CONSTRAINT | DisableBit.EQUALITY)))
   use_newton = m.opt.solver == SolverType.NEWTON and d.njmax > 0
 
@@ -2631,6 +2828,14 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
     inputs=[m.opt.timestep, d.qpos, d.qvel, d_out.qacc, d_out.qpos.grad, d_out.qvel.grad, d_out.qacc.grad],
     outputs=[adj_qvel, adj_qacc, nonfinite],
   )
+  # Avoid importing/compiling flex_rod plastic kernels on models without plastic state.
+  if m.nplastic > 0:
+    wp.launch(
+      _flex_rod().check_plastic_finite,
+      dim=(nworld, m.nplastic),
+      inputs=[d.plastic, d_out.plastic.grad],
+      outputs=[nonfinite],
+    )
 
   # Short-circuit worlds with non-finite state/cotangent before replay and iterative solves so
   # NaN states never burn full opt.iterations in PCG/CG, then restore NaN into lam for those worlds.
@@ -2642,6 +2847,14 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
     inputs=[m.qpos0, d.qpos, d.qvel, d_out.qacc, adj_qacc, nonfinite],
     outputs=[d_bwd.qpos, d_bwd.qvel, d_bwd.qacc, adj_qacc_clean],
   )
+  # Avoid importing/compiling flex_rod plastic kernels on models without plastic state.
+  if m.nplastic > 0:
+    wp.launch(
+      _flex_rod().sanitize_plastic,
+      dim=(nworld, m.nplastic),
+      inputs=[d.plastic, nonfinite],
+      outputs=[d_bwd.plastic],
+    )
 
   # Replay the position stage of forward.forward; the metric factorisation may have been skipped.
   smooth.kinematics(m, d_bwd)
@@ -2678,26 +2891,47 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
 
   adj_xpos = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
   adj_xvel = wp.zeros((nworld, m.nflexvert), dtype=wp.vec3)
-  _accumulate_flex_vjp(m, d_bwd, xvel, xlam, xacc, has_eq, adj_xpos, adj_xvel)
-
   res_qpos = wp.zeros((nworld, nv), dtype=float)
   res_qvel = wp.zeros((nworld, nv), dtype=float)
+  _accumulate_flex_vjp(
+    m,
+    d,
+    d_out,
+    d_bwd,
+    lam,
+    xvel,
+    xlam,
+    xacc,
+    has_eq,
+    has_centerline_rod,
+    has_chain_rod,
+    adj_xpos,
+    adj_xvel,
+    res_qpos,
+    res_qvel,
+  )
+
   passive.flex_scatter(m, d_bwd, res_qpos, adj_xpos)
   passive.flex_scatter(m, d_bwd, res_qvel, adj_xvel)
 
   adj_site_xpos = d_out.site_xpos.grad if m.nsite > 0 else None
-  if d_out.xpos.grad is not None or adj_site_xpos is not None:
+  if d_out.xpos.grad is not None or d_out.xquat.grad is not None or adj_site_xpos is not None:
     wp.launch(
-      _slide_kinematics_vjp,
+      _kinematics_vjp,
       dim=(nworld, m.njnt),
       inputs=[
         m.nsite,
+        m.jnt_type,
         m.jnt_qposadr,
         m.jnt_bodyid,
         m.site_bodyid,
         m.body_subtreenum,
+        d_bwd.xquat,
+        d_bwd.xanchor,
         d_bwd.xaxis,
+        d_bwd.site_xpos,
         d_out.xpos.grad,
+        d_out.xquat.grad,
         adj_site_xpos,
       ],
       outputs=[res_qpos],
@@ -2713,13 +2947,16 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
     inputs=[d_out.qpos.grad, adj_qvel, res_qpos, res_qvel, nonfinite],
     outputs=[d.qpos.grad, d.qvel.grad],
   )
+  # Guard avoids zero-sized launch on models without plastic state.
+  if m.nplastic > 0 and d.plastic.grad is not None:
+    wp.launch(_fill_nonfinite_nan, dim=(nworld, m.nplastic), inputs=[nonfinite], outputs=[d.plastic.grad])
 
-  # Applied forces enter qfrc_smooth linearly; rooted 3-slider Jacobians do not depend on qpos.
+  # Applied forces enter qfrc_smooth linearly; 3-slider and twist-hinge Jacobians are constant.
   if d.qfrc_applied.grad is not None:
     wp.launch(diff.accum_cols, dim=(nworld, nv), inputs=[lam], outputs=[d.qfrc_applied.grad])
   if d.xfrc_applied.grad is not None:
     wp.launch(
-      _slide_xfrc_vjp,
+      _xfrc_vjp,
       dim=(nworld, m.nbody),
       inputs=[m.body_weldid, m.body_dofnum, m.body_dofadr, d_bwd.cdof, lam],
       outputs=[d.xfrc_applied.grad],
@@ -2746,7 +2983,7 @@ def step_backward(m: Model, d: Data, d_out: Data | None = None):
 
 
 def register() -> None:
-  """Registers the analytic backward rule for `step` on discrete 3D flexes."""
+  """Registers the analytic backward rule for `step` on discrete 1D and 3D flexes."""
   diff.register_adjoint(
     "step",
     step_backward,

@@ -810,8 +810,7 @@ class FlexDiffTest(parameterized.TestCase):
       np.testing.assert_array_equal(got, want)
 
   @parameterized.named_parameters(
-    dict(testcase_name="rod", reason="dimension other than 3", flex='dim="1" count="4 1 1"'),
-    dict(testcase_name="shell", reason="dimension other than 3", flex='dim="2" count="3 3 1"'),
+    dict(testcase_name="shell", reason="dimension other than 1 or 3", flex='dim="2" count="3 3 1"'),
     dict(testcase_name="interpolated", reason="interpolated flexes", flex='dim="3" count="3 3 3" dof="trilinear"'),
     dict(
       testcase_name="jointed_parent",
@@ -865,7 +864,7 @@ class FlexDiffTest(parameterized.TestCase):
     ),
     dict(
       testcase_name="euler",
-      reason="supports only IntegratorType.DISCRETE with stock 3D flexes",
+      reason="supports only IntegratorType.DISCRETE with stock 1D and 3D flexes",
       option='integrator="Euler"',
     ),
     dict(testcase_name="pgs", reason="solvers other than CG and NEWTON", edits={"opt.solver": int(mujoco.mjtSolver.mjSOL_PGS)}),
