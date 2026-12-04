@@ -1,6 +1,6 @@
 # 1D rod backward: text for the pull request
 
-**Status (2026-12-04 23:55 UTC): FINAL.** The branch `flex-adjoint-1d` is at `110d6342`. Everything found in five rounds of independent review is fixed, and the last rounds found nothing blocking. Use the title and description below.
+**Status (2026-12-04 23:55 UTC): FINAL.** The branch `flex-adjoint-1d` is at `110d6342`. Every blocking finding from five rounds of independent review is fixed and re-verified, and the last two rounds found nothing blocking; what remains is stated in the description as limits. Use the title and description below.
 
 - **Open the PR from:** https://github.com/google-deepmind/mujoco_warp/compare/main...kelthuzadyl:mujoco_warp:flex-adjoint-1d?expand=1 (choose "Create draft pull request" while #2033 is still open; it can be marked ready once #2033 has merged)
 - **Title:** `Analytic backward for the discrete step on stock 1D rod flexes`
