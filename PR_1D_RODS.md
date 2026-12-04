@@ -1,6 +1,6 @@
 # 1D rod backward: text for the pull request
 
-**Status (2026-12-04 21:16 UTC): NOT FINAL, checkpoint.** The branch `flex-adjoint-1d` is at `7dadde47`: the wrong `dk` gradient and the untested helper from the earlier version of this file are fixed and verified. Three further review findings are being fixed (listed under "Open items" below). When they are pushed, this file is updated and this line will say FINAL. The text below is accurate for `7dadde47` and can be used as it is.
+**Status (2026-12-04 22:50 UTC): NOT FINAL, second checkpoint.** The branch `flex-adjoint-1d` is at `396a18a4`. Everything found in four rounds of independent review that affects stock models is fixed and verified; the last review round found no blocking issue. A final check of a few extreme-value cases and of this text is still running; this line will say FINAL when it is done. The text below is accurate for `396a18a4` and can be used as it is.
 
 - **Open the PR from:** https://github.com/google-deepmind/mujoco_warp/compare/main...kelthuzadyl:mujoco_warp:flex-adjoint-1d?expand=1 (choose "Create draft pull request")
 - **Title:** `Analytic backward for the discrete step on stock 1D rod flexes`
@@ -12,19 +12,13 @@
 
 Extends the analytic backward of the discrete step from #2033 (3D flexes) to stock 1D rod flexes.
 
-**Stacked on #2033.** Until that merges, this PR also shows its commits. New here are two commits, `22bcafcf` (rods) and `7dadde47` (fixes from review), plus two merge commits that bring in `main` and #2033's current head (`d578c7b0`, `main` at `6b1cfe16`). Against #2033:
+**Stacked on #2033.** Until that merges, this PR also shows its commits. New here are three commits, `22bcafcf` (rods) and `7dadde47`, `396a18a4` (fixes from review), plus two merge commits that bring in `main` and #2033's current head (`d578c7b0`, `main` at `6b1cfe16`). Against #2033:
 
-- `mujoco_warp/_src/diff/flex_rod.py` (new, 1,676 lines): rod hinge and hinge-pair math, reverse kernels for centerline rods and open DER chains, the `flex_bending` consistency survey. Imported lazily, so untaped runs and taped models without rods or plastic state never load it.
-- `mujoco_warp/_src/diff/flex.py` (+343/−99): gate, `d.plastic` state and cotangent flow, twist-hinge kinematics and `xfrc_applied` torque VJPs.
-- `mujoco_warp/_src/diff/flex_rod_test.py` (new, 1,853 lines).
-- `mujoco_warp/_src/diff/flex_test.py` (+2/−3): the rod case moves out of the unsupported list; two messages now say "1D and 3D".
+- `mujoco_warp/_src/diff/flex_rod.py` (new, 1,758 lines): rod hinge and hinge-pair math, reverse kernels for centerline rods and open DER chains, the `flex_bending` consistency survey. Imported lazily, so untaped runs and taped models without rods or plastic state never load it.
+- `mujoco_warp/_src/diff/flex.py` (+355/−99): gate, `d.plastic` state and cotangent flow, twist-hinge kinematics and `xfrc_applied` torque VJPs, array-size checks before the parameter surveys.
+- `mujoco_warp/_src/diff/flex_rod_test.py` (new, 2,999 lines): end-to-end tests against finite differences of MuJoCo C, and direct tests of each differentiated rod helper.
+- `mujoco_warp/_src/diff/flex_test.py` (+35/−3): the rod case moves out of the unsupported list; malformed-array rejections.
 - No change outside `mujoco_warp/_src/diff/`, and none to `diff/__init__.py`.
-
-## Open items (draft)
-
-- **Small rest curvature on centerline rods.** The hinge and hinge-pair weights lose precision as the rest curvature goes to zero: at `r0 = 2e-4` the gradient error is about 5e-4; at `1e-8` the sign can differ between CPU and GPU; below about `1e-16` the gradient overflows or becomes NaN while the forward stays finite. Ordinary curvatures are unaffected. Fix in progress (a cancellation-free form of the same weights).
-- **Malformed parameter arrays.** A zero-size or truncated `flex_bending`, `flex_damping` or `flex_stiffness` crashes `step_supported` instead of being rejected. Fix in progress.
-- **Extreme magnitudes.** A hinge-pair stiffness of `1e18`, or a curvature near `MJ_MINVAL` with scale above `1e12`, gives a NaN gradient with a finite forward.
 
 ## What is supported
 
@@ -38,7 +32,7 @@ Under `IntegratorType.DISCRETE`, `SolverType.CG` and `SolverType.NEWTON`, alone 
 
 ## What is rejected
 
-`step_supported` rejects, with a reason: `EnableBit.IPC`, sleep, contacts, 2D shells, interpolated flexes, rods with stretch stiffness, clamped ends on moving bodies, elastoplastic flexes and joints, twist hinges that are offset, duplicated, have welded children or are not direct children of the world, negative or non-finite `flex_damping` (all flexes), negative or non-finite `opt.timestep`, and inconsistent `flex_bending` (changed header or vertex indices, changed twist-joint or box slots, non-positive DER `k1` or `k1 + dk`, negative `kt`, negative stiffness or rest curvature, non-integer or out-of-range index slots). The parameter checks re-run on every eager recorded step while the array requires a gradient.
+`step_supported` rejects, with a reason: `EnableBit.IPC`, sleep, contacts, 2D shells, interpolated flexes, rods with stretch stiffness, clamped ends on moving bodies, elastoplastic flexes and joints, twist hinges that are offset, duplicated, have welded children or are not direct children of the world, negative or non-finite `flex_damping` (all flexes), negative or non-finite `opt.timestep`, and inconsistent `flex_bending` (changed header or vertex indices, changed twist-joint or box slots, non-positive DER `k1` or `k1 + dk`, negative `kt`, negative stiffness or rest curvature, non-integer or out-of-range index slots), and empty or truncated parameter arrays. The parameter checks re-run on every eager recorded step while the array requires a gradient.
 
 ## Known limits
 
@@ -48,21 +42,25 @@ Under `IntegratorType.DISCRETE`, `SolverType.CG` and `SolverType.NEWTON`, alone 
 - **Graph capture.** `diff` skips `step_supported` while capturing, as in #2033.
 - **`eq_solref` with mixed signs or a zero entry.** mujoco_warp applies each sign rule independently while MuJoCo C substitutes the default. The backward follows mujoco_warp's forward, so it differs from C finite differences at exactly those values.
 - **Forward convergence.** As in #2033, gradients are accurate once the forward solve has converged.
+- **Extreme stiffness.** Where the forward itself is ill-conditioned in float32 (stiffness-to-mass ratio beyond about 1e7 per step), the Newton backward can return NaN; hinge-pair stiffnesses above about 1.8e19 overflow in the forward. Non-zero centerline rest curvatures below about 1e-16 are outside the supported range: the forward overflows below 1e-19, and gradients can be wrong or NaN there. A rest curvature of exactly 0 is fine.
+- **Valid models only.** The gate checks parameter values and the sizes of `flex_bending`, `flex_damping`, `flex_stiffness` and `flexedge_length0`. Other structurally invalid arrays in a hand-built `Model` (wrong dtype, empty topology arrays) are not validated.
 
 ## How it was tested
 
-On `7dadde47` (`main` at `6b1cfe16`):
+On `396a18a4` (`main` at `6b1cfe16`):
 
-- **CPU with the locked versions** (`warp-lang` 1.19.0, `mujoco-core` 4.0.2.dev1032532110): full suite `pytest --cpu -n 8`: 4687 passed, 80 skipped (`main` alone: 4538 passed, 74 skipped).
-- **GPU (A100, `warp-lang` 1.17.0):** `diff/flex_rod_test.py` + `diff/flex_test.py` + `diff_test.py`: 989 passed, 1 skipped. `forward_test.py`: 305 passed, 7 skipped.
-- **Against finite differences of float64 MuJoCo C**, separate from the unit tests (GPU):
-  - 16 rod models (DER chains, centerline single-hinge and hinge-pair, `EqType.FLEX`, a 30-vertex rod on sparse Cholesky, mixed 1D + 3D), CG and Newton, `nworld` 1 and 2, 1 and 5 steps, at compiled and at per-hinge perturbed parameters: 236 of 236 admitted runs pass. Worst relative error 9.7e-4 on 15 models and 1.9e-3 on the stiff chain with edge equalities (`young=1e7`); on that model one near-zero `eq_solimp` direction is 3.3e-2 relative and passes on the absolute tolerance (1e-5).
-  - The `dk` gradient: 104 cases over box and circular sections, `dk` positive, negative, zero and within 1e-10 of zero, orthogonal and generic bends, CG and Newton, 1 and 5 steps: all within 1.1e-3, on CPU and GPU; CPU and GPU gradients agree to 5.9e-6.
+- **CPU with the locked versions** (`warp-lang` 1.19.0, `mujoco-core` 4.0.2.dev1032532110): full suite `pytest --cpu -n 8`: 4700 passed, 80 skipped (`main` alone: 4538 passed, 74 skipped).
+- **GPU (A100, `warp-lang` 1.17.0):** `diff/flex_rod_test.py` + `diff/flex_test.py` + `diff_test.py`: 1002 passed, 1 skipped. `forward_test.py`: 305 passed, 7 skipped.
+- **Against finite differences of float64 MuJoCo C**, separate from the unit tests:
+  - 16 rod models (DER chains, centerline single-hinge and hinge-pair, `EqType.FLEX`, a 30-vertex rod on sparse Cholesky, mixed 1D + 3D), CG and Newton, `nworld` 1 and 2, 1 and 5 steps, at compiled and at per-hinge perturbed parameters (GPU): 236 of 236 admitted runs pass. Worst relative error below 1e-3 on 15 models and 1.2e-3 on the stiff chain with edge equalities (`young=1e7`); a few near-zero directions pass on the absolute tolerance (1e-5).
+  - The `dk` gradient: 104 cases over box and circular sections, `dk` positive, negative, zero and within 1e-10 of zero, orthogonal and generic bends, CG and Newton, 1 and 5 steps: all within 1.1e-3 on CPU and GPU; CPU and GPU gradients agree to 4.8e-6.
+  - Rest curvature of centerline rods: 96 points from 0 and 1e-21 to 1 on single-hinge, hinge-pair, ring and star models: all finite on CPU and GPU, and within 8.8e-5 for rest curvature of 1e-18 and above on models with non-zero stiffness.
 - **3D unchanged:** taped 3D gradients are bitwise identical to #2033 (48 arrays); 26 of 26 3D finite-difference cases pass (worst 2.2e-4).
 - **Untaped `step(m, d)`:** bitwise identical to `main` on rod, 3D, humanoid and sleep scenes (CPU, 55 arrays).
-- **Gate:** 362 invalid values in `flex_bending` index and switch slots (non-finite, fractional, negative, out of range, 1e20, 1e38) across the five rod modes are all rejected without a crash, on CPU and GPU; in-place updates of the continuous slots stay admitted.
+- **Gate:** 362 invalid values in `flex_bending` index and switch slots (non-finite, fractional, negative, out of range, 1e20, 1e38) across the five rod modes, and 184 empty, truncated or mis-shaped parameter arrays, are all rejected without a crash on CPU and GPU; in-place updates of the continuous slots stay admitted.
 - **Determinism and capture:** bitwise-repeatable gradients with `DeterminismType.ATOMICS` (5 repeats, 3 rod models); warm and cold CUDA graph capture replay equal to eager.
-- **Tests bite:** 35 mutations and reverts, covering every test added in `7dadde47` and a sample of the earlier ones, each make a test fail on GPU.
+- **Tests bite:** 69 mutations and reverts, covering every test added in the two fix commits, each differentiated helper branch, and a sample of the earlier tests, each make a test fail on GPU.
+- **Backward time** on rod models is unchanged by the fix commits (0.96–1.00× on an A100).
 - `ruff` (0.14.1, 0.14.14, 0.17.6), `pre-commit run -a` and the kernel analyzer with `--check_atomic=True` (including `_src/diff/*.py`) are clean.
 
 ## Not tested
