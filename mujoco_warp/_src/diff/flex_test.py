@@ -972,6 +972,39 @@ class FlexDiffTest(parameterized.TestCase):
     if step_mode == "out_of_place":
       np.testing.assert_array_equal(d_out.qpos.numpy(), np.inf)
 
+  def test_malformed_survey_arrays(self):
+    """Empty or truncated flex_stiffness/flex_damping/flexedge_length0 reject on host cleanly."""
+    spec = mujoco.MjSpec.from_string(
+      """
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="CG"><flag contact="disable"/></option>
+        <worldbody>
+          <flexcomp name="f" type="grid" count="2 2 2" spacing="0.1 0.1 0.1" pos="0 0 1" dim="3" mass="0.1">
+            <elasticity young="1e4" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    spec.flexes[0].elastic3d = 1
+    mjm = spec.compile()
+    cases = (
+      ("empty_stiffness", "flex_stiffness", 0, "flex_stiffness array size"),
+      ("short_stiffness", "flex_stiffness", 5, "flex_stiffness array size"),
+      ("empty_damping", "flex_damping", 0, "flex_damping array size"),
+      ("empty_length0", "flexedge_length0", 0, "flexedge_length0 array size"),
+    )
+    for label, field, length, reason in cases:
+      with self.subTest(case=label):
+        m = mjw.put_model(mjm)
+        d = mjw.make_data(mjm)
+        d_out = mjw.make_data(mjm)
+        setattr(m, field, wp.zeros(length, dtype=float))
+        with wp.Tape() as tape, self.assertRaisesRegex(NotImplementedError, reason):
+          mjw.step(m, d, d_out)
+        self.assertEmpty(tape.launches)
+        self.assertEmpty(tape.gradients)
+
   def test_stable_neo_hookean_isotropy(self):
     """SNH stiffness, k23, and length0 are checked statically and during eager steps."""
     spec = mujoco.MjSpec.from_string(

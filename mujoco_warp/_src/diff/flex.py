@@ -101,6 +101,11 @@ Limits:
     Model) instead.
   - Accuracy follows the forward: float32 and iterative solves (eff_solve / CG) stopped at their
     respective tolerances, so gradients degrade with the stiffness to mass ratio like the step does.
+    At extreme stiffness-to-mass ratios (e.g. flex_stiffness or hinge-pair tc/ts where h^2 K / M
+    exceeds float32 precision ~1e7), float32 Newton Cholesky in the backward can lose positive
+    definiteness (lam = NaN) even when unconstrained forward PCG still returns a large finite
+    (unstable) qacc; extreme |tc|, |ts| > ~1.8e19 also overflow tc^2 + ts^2 in forward
+    passive._rod_pair_weights.
   - With default opt.run_qacc_smooth=True and SolverType.NEWTON, worlds with no active equality
     rows (nefc == 0) solve the forward via iteration-capped PCG / exact rod Cholesky (eff_solve)
     while the backward linear solve is direct Newton Cholesky (when d.njmax > 0). Gradients are
@@ -2477,6 +2482,11 @@ def _stiffness_reasons(m: Model) -> list[str]:
   gradient on an SNH model, reading back six scalars per flex. Otherwise it runs once per array
   identity; during CUDA graph capture it returns the cached verdict.
   """
+  if m.nflex > 0 and m.nflexelem > 0 and m.nflexstiffness > 0:
+    if m.flex_stiffness.ndim != 1 or m.flex_stiffness.shape[0] < m.nflexstiffness:
+      return [f"flex_stiffness array size ({m.flex_stiffness.shape}) smaller than nflexstiffness ({m.nflexstiffness})"]
+  if m.nflex > 0 and m.nflexedge > 0 and (m.flexedge_length0.ndim != 1 or m.flexedge_length0.shape[0] < m.nflexedge):
+    return [f"flexedge_length0 array size ({m.flexedge_length0.shape}) smaller than nflexedge ({m.nflexedge})"]
   key = cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
   if cached is not None and refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
@@ -2523,6 +2533,8 @@ def _damping_reasons(m: Model) -> list[str]:
   """
   if m.nflex == 0:
     return []
+  if m.flex_damping.ndim != 1 or m.flex_damping.shape[0] < m.nflex:
+    return [f"flex_damping array size ({m.flex_damping.shape}) smaller than nflex ({m.nflex})"]
   key = cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
   cached = _DAMPING_CACHE.get(key)
   if cached is not None and refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):

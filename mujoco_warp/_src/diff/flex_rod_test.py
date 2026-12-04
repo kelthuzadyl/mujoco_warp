@@ -29,11 +29,14 @@ from absl.testing import parameterized
 import mujoco_warp as mjw
 from mujoco_warp import test_data
 from mujoco_warp._src import math
+from mujoco_warp._src import support
 from mujoco_warp._src.diff import flex_rod
 from mujoco_warp._src.types import FLEX_STIFFNESS_3D
+from mujoco_warp._src.types import MJ_MINVAL
 from mujoco_warp._src.types import ROD_HINGE_SIZE
 from mujoco_warp._src.types import EnableBit
 from mujoco_warp._src.types import OverflowType
+from mujoco_warp._src.types import mat43
 
 # Norm of the gradient error over the norm of the finite-difference reference.
 _REL_TOL = 1e-4
@@ -140,6 +143,203 @@ def _orthogonals_vjp_kernel(
   ui, _ = math.orthogonals(ai)
   u_out[i] = ui
   a_bar_out[i] = flex_rod._adj_orthogonals_u(ai, ui, u_bar[i])
+
+
+@wp.kernel(enable_backward=True)
+def _orthogonals_diff_test_kernel(
+  # In:
+  a: wp.array[wp.vec3],
+  wb: wp.array[wp.vec3],
+  wc: wp.array[wp.vec3],
+  # Out:
+  b_out: wp.array[wp.vec3],
+  c_out: wp.array[wp.vec3],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  b, c = flex_rod._orthogonals_diff(a[i])
+  b_out[i] = b
+  c_out[i] = c
+  phi_out[i] = wp.dot(wb[i], b) + wp.dot(wc[i], c)
+
+
+@wp.kernel(enable_backward=True)
+def _rod_hinge_test_kernel(
+  # In:
+  xa: wp.array[wp.vec3],
+  xv: wp.array[wp.vec3],
+  xb: wp.array[wp.vec3],
+  w_kb: wp.array[wp.vec3],
+  w_a0: wp.array[wp.mat33],
+  w_a1: wp.array[wp.mat33],
+  # Out:
+  ok_out: wp.array[bool],
+  kb_out: wp.array[wp.vec3],
+  a0_out: wp.array[wp.mat33],
+  a1_out: wp.array[wp.mat33],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  ok, kb, A0, A1 = flex_rod._rod_hinge_diff(xa[i], xv[i], xb[i])
+  ok_out[i] = ok
+  kb_out[i] = kb
+  a0_out[i] = A0
+  a1_out[i] = A1
+  acc = wp.dot(w_kb[i], kb)
+  wa0 = w_a0[i]
+  wa1 = w_a1[i]
+  for r in range(3):
+    for c in range(3):
+      acc += wa0[r, c] * A0[r, c] + wa1[r, c] * A1[r, c]
+  phi_out[i] = acc
+
+
+@wp.kernel(enable_backward=True)
+def _rod_hinge_weights_test_kernel(
+  # In:
+  kb: wp.array[wp.vec3],
+  k: wp.array[float],
+  kb0: wp.array[float],
+  w_g: wp.array[wp.vec3],
+  w_wk: wp.array[wp.mat33],
+  w_wd: wp.array[wp.mat33],
+  # Out:
+  g_out: wp.array[wp.vec3],
+  wk_out: wp.array[wp.mat33],
+  wd_out: wp.array[wp.mat33],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  g, Wk, Wd = flex_rod._rod_hinge_weights_diff(kb[i], k[i], kb0[i])
+  g_out[i] = g
+  wk_out[i] = Wk
+  wd_out[i] = Wd
+  acc = wp.dot(w_g[i], g)
+  wwk = w_wk[i]
+  wwd = w_wd[i]
+  for r in range(3):
+    for c in range(3):
+      acc += wwk[r, c] * Wk[r, c] + wwd[r, c] * Wd[r, c]
+  phi_out[i] = acc
+
+
+@wp.kernel(enable_backward=True)
+def _rod_pair_test_kernel(
+  # In:
+  x0: wp.array[wp.vec3],
+  x1: wp.array[wp.vec3],
+  x2: wp.array[wp.vec3],
+  x3: wp.array[wp.vec3],
+  w_om: wp.array[wp.vec4],
+  w_j0: wp.array[mat43],
+  w_j1: wp.array[mat43],
+  w_j2: wp.array[mat43],
+  w_j3: wp.array[mat43],
+  # Out:
+  ok_out: wp.array[bool],
+  om_out: wp.array[wp.vec4],
+  j0_out: wp.array[mat43],
+  j1_out: wp.array[mat43],
+  j2_out: wp.array[mat43],
+  j3_out: wp.array[mat43],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  ok, om, J0, J1, J2, J3 = flex_rod._rod_pair_diff(x0[i], x1[i], x2[i], x3[i])
+  ok_out[i] = ok
+  om_out[i] = om
+  j0_out[i] = J0
+  j1_out[i] = J1
+  j2_out[i] = J2
+  j3_out[i] = J3
+  acc = wp.dot(w_om[i], om)
+  wj0 = w_j0[i]
+  wj1 = w_j1[i]
+  wj2 = w_j2[i]
+  wj3 = w_j3[i]
+  for r in range(4):
+    for c in range(3):
+      acc += wj0[r, c] * J0[r, c] + wj1[r, c] * J1[r, c] + wj2[r, c] * J2[r, c] + wj3[r, c] * J3[r, c]
+  phi_out[i] = acc
+
+
+@wp.kernel(enable_backward=True)
+def _rod_pair_weights_test_kernel(
+  # In:
+  om: wp.array[wp.vec4],
+  w0: wp.array[float],
+  w1: wp.array[float],
+  r0a: wp.array[float],
+  r0b: wp.array[float],
+  tc: wp.array[float],
+  ts: wp.array[float],
+  w_g: wp.array[wp.vec4],
+  w_wk: wp.array[wp.mat44],
+  w_wd: wp.array[wp.mat44],
+  # Out:
+  g_out: wp.array[wp.vec4],
+  wk_out: wp.array[wp.mat44],
+  wd_out: wp.array[wp.mat44],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  g, Wk, Wd = flex_rod._rod_pair_weights_diff(om[i], w0[i], w1[i], r0a[i], r0b[i], tc[i], ts[i])
+  g_out[i] = g
+  wk_out[i] = Wk
+  wd_out[i] = Wd
+  acc = wp.dot(w_g[i], g)
+  wwk = w_wk[i]
+  wwd = w_wd[i]
+  for r in range(4):
+    for c in range(4):
+      acc += wwk[r, c] * Wk[r, c] + wwd[r, c] * Wd[r, c]
+  phi_out[i] = acc
+
+
+@wp.kernel(enable_backward=True)
+def _rod_pt_test_kernel(
+  # In:
+  t_from: wp.array[wp.vec3],
+  t_to: wp.array[wp.vec3],
+  u_in: wp.array[wp.vec3],
+  w_u: wp.array[wp.vec3],
+  w_v: wp.array[wp.vec3],
+  # Out:
+  ok_out: wp.array[bool],
+  u_out: wp.array[wp.vec3],
+  v_out: wp.array[wp.vec3],
+  phi_out: wp.array[float],
+):
+  i = wp.tid()
+  ok, u, v = flex_rod._rod_pt_diff(t_from[i], t_to[i], u_in[i])
+  ok_out[i] = ok
+  u_out[i] = u
+  v_out[i] = v
+  phi_out[i] = wp.dot(w_u[i], u) + wp.dot(w_v[i], v)
+
+
+@wp.kernel(enable_backward=False)
+def _rod_pt_adj_kernel(
+  # In:
+  t_from: wp.array[wp.vec3],
+  t_to: wp.array[wp.vec3],
+  u_in: wp.array[wp.vec3],
+  u_bar: wp.array[wp.vec3],
+  # Out:
+  ok_out: wp.array[bool],
+  u_out: wp.array[wp.vec3],
+  tf_bar_out: wp.array[wp.vec3],
+  tt_bar_out: wp.array[wp.vec3],
+  ui_bar_out: wp.array[wp.vec3],
+):
+  i = wp.tid()
+  ok, u, _ = support.rod_parallel_transport(t_from[i], t_to[i], u_in[i])
+  ok_out[i] = ok
+  u_out[i] = u
+  tf_b, tt_b, ui_b = flex_rod._adj_rod_pt(t_from[i], t_to[i], u_in[i], u, u_bar[i])
+  tf_bar_out[i] = tf_b
+  tt_bar_out[i] = tt_b
+  ui_bar_out[i] = ui_b
 
 
 @wp.kernel(enable_backward=True)
@@ -929,6 +1129,31 @@ class FlexRodDiffTest(parameterized.TestCase):
       reason="joints other than flex vertex slide joints and 1D rod twist hinges",
       mutate=lambda m, _d, _do: _reparent_first_twist(m, 1),
     ),
+    dict(
+      testcase_name="empty_bending",
+      reason="flex_bending array size",
+      mutate=lambda m, _d, _do: setattr(m, "flex_bending", wp.zeros(0, dtype=float)),
+    ),
+    dict(
+      testcase_name="short_bending",
+      reason="flex_bending array size",
+      mutate=lambda m, _d, _do: setattr(m, "flex_bending", wp.zeros(5, dtype=float)),
+    ),
+    dict(
+      testcase_name="empty_rodhinge_map",
+      reason="flex_rodhinge_map array size",
+      mutate=lambda m, _d, _do: setattr(m, "flex_rodhinge_map", wp.zeros(0, dtype=wp.vec2i)),
+    ),
+    dict(
+      testcase_name="empty_damping",
+      reason="flex_damping array size",
+      mutate=lambda m, _d, _do: setattr(m, "flex_damping", wp.zeros(0, dtype=float)),
+    ),
+    dict(
+      testcase_name="empty_length0",
+      reason="flexedge_length0 array size",
+      mutate=lambda m, _d, _do: setattr(m, "flexedge_length0", wp.zeros(0, dtype=float)),
+    ),
   )
   def test_1d_unsupported(
     self, reason, parent="", pin='<pin id="0"/>', world="", edits=None, mutate=None, step_mode="normal", xml=None
@@ -1697,7 +1922,7 @@ class FlexRodDiffTest(parameterized.TestCase):
       self._check_params(r)
 
   def test_1d_adj_orthogonals_u(self):
-    """Direct finite-difference check of _adj_orthogonals_u on both |a[1]| < 0.5 and >= 0.5."""
+    """Direct FD check of _adj_orthogonals_u and _orthogonals_diff on both |a[1]| branches."""
     rng = np.random.default_rng(313)
     raw = np.array(
       [
@@ -1711,6 +1936,7 @@ class FlexRodDiffTest(parameterized.TestCase):
     )
     vecs = (raw / np.linalg.norm(raw, axis=1, keepdims=True)).astype(np.float32)
     ubars = rng.standard_normal(vecs.shape).astype(np.float32)
+    cbars = rng.standard_normal(vecs.shape).astype(np.float32)
 
     u_out = wp.zeros(len(vecs), dtype=wp.vec3)
     a_bar_out = wp.zeros(len(vecs), dtype=wp.vec3)
@@ -1723,16 +1949,39 @@ class FlexRodDiffTest(parameterized.TestCase):
     u_np = u_out.numpy().astype(np.float64)
     a_bar_np = a_bar_out.numpy().astype(np.float64)
 
-    def _orth_u(a):
+    a_ad = wp.array(vecs, dtype=wp.vec3, requires_grad=True)
+    b_ad_out = wp.zeros(len(vecs), dtype=wp.vec3)
+    c_ad_out = wp.zeros(len(vecs), dtype=wp.vec3)
+    phi_ad = wp.zeros(len(vecs), dtype=float, requires_grad=True)
+    with wp.Tape() as tape:
+      wp.launch(
+        _orthogonals_diff_test_kernel,
+        dim=len(vecs),
+        inputs=[a_ad, wp.array(ubars, dtype=wp.vec3), wp.array(cbars, dtype=wp.vec3)],
+        outputs=[b_ad_out, c_ad_out, phi_ad],
+      )
+    phi_ad.grad.fill_(1.0)
+    tape.backward()
+    b_ad_np = b_ad_out.numpy().astype(np.float64)
+    c_ad_np = c_ad_out.numpy().astype(np.float64)
+    a_ad_grad = a_ad.grad.numpy().astype(np.float64)
+
+    def _orth_bc(a):
       ref = np.array([0.0, 1.0, 0.0]) if (-0.5 < a[1] < 0.5) else np.array([0.0, 0.0, 1.0])
       b = ref - a * np.dot(a, ref)
-      return b / np.linalg.norm(b)
+      b = b / np.linalg.norm(b)
+      return b, np.cross(a, b)
 
-    for i, (av, ub) in enumerate(zip(vecs.astype(np.float64), ubars.astype(np.float64))):
-      np.testing.assert_allclose(u_np[i], _orth_u(av), rtol=1e-6, atol=1e-6)
-      fd = _central(lambda x: float(np.dot(ub, _orth_u(x))), av, np.full(3, 1e-7))
-      self.assertGreater(float(np.linalg.norm(fd)), 1e-2)
-      self._assert_grad(f"adj_orthogonals_u[{i}]", a_bar_np[i], fd)
+    for i, (av, ub, cb) in enumerate(zip(vecs.astype(np.float64), ubars.astype(np.float64), cbars.astype(np.float64))):
+      b_ref, c_ref = _orth_bc(av)
+      np.testing.assert_allclose(u_np[i], b_ref, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(b_ad_np[i], b_ref, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(c_ad_np[i], c_ref, rtol=1e-6, atol=1e-6)
+      fd_u = _central(lambda x: float(np.dot(ub, _orth_bc(x)[0])), av, np.full(3, 1e-7))
+      self.assertGreater(float(np.linalg.norm(fd_u)), 1e-2)
+      self._assert_grad(f"adj_orthogonals_u[{i}]", a_bar_np[i], fd_u)
+      fd_bc = _central(lambda x: float(np.dot(ub, _orth_bc(x)[0]) + np.dot(cb, _orth_bc(x)[1])), av, np.full(3, 1e-7))
+      self._assert_grad(f"orthogonals_diff[{i}]", a_ad_grad[i], fd_bc)
 
   def test_1d_rod_ktheta_diff(self):
     """Direct value and reverse-mode FD check of _rod_ktheta_diff across every branch."""
@@ -1821,6 +2070,903 @@ class FlexRodDiffTest(parameterized.TestCase):
             args_m[idx_arg] -= step
             fd = (_fwd64(*args_p) - _fwd64(*args_m)) / (2.0 * step)
             self.assertAlmostEqual(grads[idx_arg][i], fd, delta=1e-4 * abs(fd) + 1e-7)
+
+  def test_1d_rod_hinge_weights_diff(self):
+    """Direct value and reverse-mode FD check of _rod_hinge_weights_diff across all branches."""
+    rng = np.random.default_rng(401)
+    # Rows: (label, kb, k, kb0, kind) covering all branches, tiny kb0, and near-MJ_MINVAL scale.
+    cases = [
+      ("kb0_0_straight", [0.0, 0.0, 0.0], 1.7, 0.0, "zero_kb0"),
+      ("kb0_0_bent", [0.4, -0.3, 0.5], 1.7, 0.0, "zero_kb0"),
+      ("kb_0_curved", [0.0, 0.0, 0.0], 1.3, 0.6, "zero_kb"),
+      ("kb_0_tiny_kb0", [0.0, 0.0, 0.0], 1.3, 1e-35, "zero_kb"),
+      ("clamped_both", [0.0008, -0.0006, 0.0005], 1.4, 1.0, "smooth"),
+      ("clamped_tang_only", [0.15, -0.10, 0.12], 1.4, 1.0, "smooth"),
+      ("active_ordinary", [0.55, -0.35, 0.42], 1.6, 0.3, "smooth"),
+      ("small_kb0_1e4", [0.4, -0.3, 0.35], 1.5, 1e-4, "tiny_kb0"),
+      ("small_kb0_1e8", [0.4, -0.3, 0.35], 1.5, 1e-8, "tiny_kb0"),
+      ("small_kb0_1e12", [0.4, -0.3, 0.35], 1.5, 1e-12, "tiny_kb0"),
+      ("small_kb0_1e15", [0.4, -0.3, 0.35], 1.5, 1e-15, "tiny_kb0"),
+      ("small_kb0_1e18", [0.4, -0.3, 0.35], 1.5, 1e-18, "tiny_kb0"),
+      ("small_kb0_1e20", [0.4, -0.3, 0.35], 1.5, 1e-20, "tiny_kb0"),
+      ("small_kb0_1e21", [0.4, -0.3, 0.35], 1.5, 1e-21, "tiny_kb0"),
+      ("minval_kb0_0_scale1e18", [0.0, 0.0, 2e-15], 1.5, 0.0, "minval_scale"),
+      ("minval_kb0_pos_scale1e18", [0.0, 0.0, 2e-15], 1.5, 0.5, "minval_scale"),
+    ]
+    n = len(cases)
+    kb_np = np.array([c[1] for c in cases], dtype=np.float32)
+    k_np = np.array([c[2] for c in cases], dtype=np.float32)
+    kb0_np = np.array([c[3] for c in cases], dtype=np.float32)
+    wg_np = rng.standard_normal((n, 3)).astype(np.float32)
+    wwk_np = rng.standard_normal((n, 3, 3)).astype(np.float32)
+    wwd_np = rng.standard_normal((n, 3, 3)).astype(np.float32)
+    for i, c in enumerate(cases):
+      if c[4] == "minval_scale":
+        wg_np[i] *= 1e18
+        wwk_np[i] *= 1e18
+        wwd_np[i] *= 1e18
+
+    kb_arr = wp.array(kb_np, dtype=wp.vec3, requires_grad=True)
+    k_arr = wp.array(k_np, dtype=float, requires_grad=True)
+    kb0_arr = wp.array(kb0_np, dtype=float, requires_grad=True)
+    g_out = wp.zeros(n, dtype=wp.vec3)
+    wk_out = wp.zeros(n, dtype=wp.mat33)
+    wd_out = wp.zeros(n, dtype=wp.mat33)
+    phi_out = wp.zeros(n, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+      wp.launch(
+        _rod_hinge_weights_test_kernel,
+        dim=n,
+        inputs=[
+          kb_arr,
+          k_arr,
+          kb0_arr,
+          wp.array(wg_np, dtype=wp.vec3),
+          wp.array(wwk_np, dtype=wp.mat33),
+          wp.array(wwd_np, dtype=wp.mat33),
+        ],
+        outputs=[g_out, wk_out, wd_out, phi_out],
+      )
+    phi_out.grad.fill_(1.0)
+    tape.backward()
+
+    g_ad = g_out.numpy().astype(np.float64)
+    wk_ad = wk_out.numpy().astype(np.float64)
+    wd_ad = wd_out.numpy().astype(np.float64)
+    dkb_ad = kb_arr.grad.numpy().astype(np.float64)
+    dk_ad = k_arr.grad.numpy().astype(np.float64)
+    dkb0_ad = kb0_arr.grad.numpy().astype(np.float64)
+
+    e = float(flex_rod._ROD_SMOOTH)
+    gam = float((1.0 + e * e) ** 0.5)
+
+    def _ref64(kb, k, kb0, frozen_zero_r=False):
+      r = 0.0 if frozen_zero_r else float(np.linalg.norm(kb))
+      I3 = np.eye(3)
+      has_r = (not frozen_zero_r) and (r * r >= MJ_MINVAL * MJ_MINVAL)
+      nn = np.outer(kb / r, kb / r) if has_r else np.zeros((3, 3))
+      Wd = 2.0 * k * (nn if has_r else I3)
+      if kb0 == 0.0:
+        return 2.0 * k * kb, 2.0 * k * I3, Wd
+      if not has_r:
+        return 2.0 * k * (1.0 - gam / e) * kb, np.zeros((3, 3)), Wd
+      rs = float(np.hypot(r, e * kb0))
+      s = 1.0 - gam * kb0 / rs
+      g = 2.0 * k * s * kb
+      u = (e * kb0) / rs
+      tang = max(0.0, s)
+      rad = max(0.0, 1.0 - (gam / e) * (u**3))
+      Wk = 2.0 * k * (tang * (I3 - nn) + rad * nn)
+      return g, Wk, Wd
+
+    for i, (label, _, _, _, kind) in enumerate(cases):
+      kb64 = kb_np[i].astype(np.float64)
+      k64 = float(k_np[i])
+      kb064 = float(kb0_np[i])
+      wg64 = wg_np[i].astype(np.float64)
+      wwk64 = wwk_np[i].astype(np.float64)
+      wwd64 = wwd_np[i].astype(np.float64)
+
+      def _phi64(kbv, kv, kb0v, frozen_zero_r=False):
+        gv, wkv, wdv = _ref64(kbv, kv, kb0v, frozen_zero_r=frozen_zero_r)
+        return float(np.dot(wg64, gv) + np.sum(wwk64 * wkv) + np.sum(wwd64 * wdv))
+
+      with self.subTest(case=label):
+        if kind == "minval_scale":
+          self.assertTrue(np.isfinite(dkb_ad[i]).all())
+          self.assertTrue(np.isfinite(dk_ad[i]))
+          self.assertTrue(np.isfinite(dkb0_ad[i]))
+          continue
+        g_ref, wk_ref, wd_ref = _ref64(kb64, k64, kb064)
+        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(wk_ad[i], wk_ref, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(wd_ad[i], wd_ref, rtol=1e-5, atol=1e-7)
+
+        frozen_r = kind == "zero_kb" or (kind == "zero_kb0" and float(np.linalg.norm(kb64)) == 0.0)
+        fd_kb = _central(lambda x: _phi64(x, k64, kb064, frozen_zero_r=frozen_r), kb64, np.full(3, 1e-7))
+        self._assert_grad(f"{label}_kb", dkb_ad[i], fd_kb)
+        fd_k = (
+          _phi64(kb64, k64 + 1e-6, kb064, frozen_zero_r=frozen_r) - _phi64(kb64, k64 - 1e-6, kb064, frozen_zero_r=frozen_r)
+        ) / 2e-6
+        self.assertAlmostEqual(dk_ad[i], fd_k, delta=1e-4 * abs(fd_k) + 1e-7)
+
+        if kind in ("zero_kb0", "zero_kb"):
+          self.assertEqual(dkb0_ad[i], 0.0)
+        elif kind == "tiny_kb0":
+          eps = 1e-7
+          fd_kb0 = (
+            -3.0 * _phi64(kb64, k64, kb064) + 4.0 * _phi64(kb64, k64, kb064 + eps) - _phi64(kb64, k64, kb064 + 2.0 * eps)
+          ) / (2.0 * eps)
+          self.assertGreater(abs(fd_kb0), 1e-2)
+          self.assertAlmostEqual(dkb0_ad[i], fd_kb0, delta=1e-4 * abs(fd_kb0) + 1e-7)
+        else:
+          eps = min(1e-7, 1e-2 * kb064)
+          fd_kb0 = (_phi64(kb64, k64, kb064 + eps) - _phi64(kb64, k64, kb064 - eps)) / (2.0 * eps)
+          self.assertAlmostEqual(dkb0_ad[i], fd_kb0, delta=1e-4 * abs(fd_kb0) + 1e-7)
+
+  def test_1d_rod_pair_weights_diff(self):
+    """Direct value and reverse-mode FD check of _rod_pair_weights_diff across all branches."""
+    rng = np.random.default_rng(409)
+    # Rows: (label, om, w0, w1, r0a, r0b, tc, ts, kind).
+    cases = [
+      ("r0_00_both_bent", [0.4, -0.3, -0.5, 0.25], 1.2, 1.5, 0.0, 0.0, 0.3, -0.2, "smooth"),
+      ("r0_00_zero_om", [0.0, 0.0, 0.0, 0.0], 1.2, 1.5, 0.0, 0.0, 0.3, -0.2, "zero_ab"),
+      ("asym_r0a_pos_r0b_0", [0.5, -0.2, 0.3, 0.4], 1.3, 1.1, 0.3, 0.0, 0.4, 0.25, "smooth"),
+      ("asym_r0a_0_r0b_pos", [0.5, -0.2, 0.3, 0.4], 1.3, 1.1, 0.0, 0.25, 0.4, 0.25, "smooth"),
+      ("zero_oma_curved", [0.0, 0.0, 0.5, -0.3], 1.2, 1.4, 0.4, 0.25, 0.3, -0.2, "zero_a"),
+      ("zero_omb_curved", [0.5, -0.3, 0.0, 0.0], 1.2, 1.4, 0.25, 0.4, 0.3, -0.2, "zero_b"),
+      ("zero_both_curved", [0.0, 0.0, 0.0, 0.0], 1.2, 1.4, 0.4, 0.35, 0.3, -0.2, "zero_ab"),
+      ("clamp_a_both_b_act", [0.0008, -0.0006, 0.6, 0.3], 1.2, 1.3, 1.0, 0.2, 0.25, -0.15, "smooth"),
+      ("clamp_a_tang_b_both", [0.15, -0.12, 0.0006, 0.0008], 1.2, 1.3, 1.0, 1.0, 0.25, -0.15, "smooth"),
+      ("clamp_a_act_b_tang", [0.6, 0.3, 0.14, -0.11], 1.2, 1.3, 0.2, 1.0, 0.25, -0.15, "smooth"),
+      ("active_ordinary", [0.55, -0.32, -0.45, 0.48], 1.3, 1.6, 0.25, 0.3, 0.4, -0.35, "smooth"),
+      ("kink_tc_ts_zero", [0.55, -0.32, -0.45, 0.48], 1.3, 1.6, 0.25, 0.3, 0.0, 0.0, "kink_t"),
+      ("small_r0a_1e4", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-4, 0.3, 0.4, -0.2, "tiny_a"),
+      ("small_r0a_1e8", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-8, 0.3, 0.4, -0.2, "tiny_a"),
+      ("small_r0a_1e12", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-12, 0.3, 0.4, -0.2, "tiny_a"),
+      ("small_r0a_1e16", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-16, 0.3, 0.4, -0.2, "tiny_a"),
+      ("small_r0a_1e21", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-21, 0.3, 0.4, -0.2, "tiny_a"),
+      ("small_r0b_1e8", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 1e-8, 0.4, -0.2, "tiny_b"),
+      ("small_r0b_1e21", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 1e-21, 0.4, -0.2, "tiny_b"),
+      ("small_both_1e20", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-20, 1e-20, 0.4, -0.2, "tiny_ab"),
+      ("extreme_tc_1e20", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 0.25, 1e20, 0.0, "finite_only"),
+      ("minval_om_scale1e12", [2e-15, 0.0, 0.4, -0.3], 1.2, 1.5, 0.3, 0.25, 0.4, -0.2, "finite_only"),
+    ]
+    n = len(cases)
+    om_np = np.array([c[1] for c in cases], dtype=np.float32)
+    w0_np = np.array([c[2] for c in cases], dtype=np.float32)
+    w1_np = np.array([c[3] for c in cases], dtype=np.float32)
+    r0a_np = np.array([c[4] for c in cases], dtype=np.float32)
+    r0b_np = np.array([c[5] for c in cases], dtype=np.float32)
+    tc_np = np.array([c[6] for c in cases], dtype=np.float32)
+    ts_np = np.array([c[7] for c in cases], dtype=np.float32)
+    wg_np = rng.standard_normal((n, 4)).astype(np.float32)
+    wwk_np = rng.standard_normal((n, 4, 4)).astype(np.float32)
+    wwd_np = rng.standard_normal((n, 4, 4)).astype(np.float32)
+    for i, c in enumerate(cases):
+      if c[0] == "minval_om_scale1e12":
+        wg_np[i] *= 1e12
+        wwk_np[i] *= 1e12
+        wwd_np[i] *= 1e12
+
+    om_arr = wp.array(om_np, dtype=wp.vec4, requires_grad=True)
+    w0_arr = wp.array(w0_np, dtype=float, requires_grad=True)
+    w1_arr = wp.array(w1_np, dtype=float, requires_grad=True)
+    r0a_arr = wp.array(r0a_np, dtype=float, requires_grad=True)
+    r0b_arr = wp.array(r0b_np, dtype=float, requires_grad=True)
+    tc_arr = wp.array(tc_np, dtype=float, requires_grad=True)
+    ts_arr = wp.array(ts_np, dtype=float, requires_grad=True)
+    g_out = wp.zeros(n, dtype=wp.vec4)
+    wk_out = wp.zeros(n, dtype=wp.mat44)
+    wd_out = wp.zeros(n, dtype=wp.mat44)
+    phi_out = wp.zeros(n, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+      wp.launch(
+        _rod_pair_weights_test_kernel,
+        dim=n,
+        inputs=[
+          om_arr,
+          w0_arr,
+          w1_arr,
+          r0a_arr,
+          r0b_arr,
+          tc_arr,
+          ts_arr,
+          wp.array(wg_np, dtype=wp.vec4),
+          wp.array(wwk_np, dtype=wp.mat44),
+          wp.array(wwd_np, dtype=wp.mat44),
+        ],
+        outputs=[g_out, wk_out, wd_out, phi_out],
+      )
+    phi_out.grad.fill_(1.0)
+    tape.backward()
+
+    g_ad = g_out.numpy().astype(np.float64)
+    wk_ad = wk_out.numpy().astype(np.float64)
+    wd_ad = wd_out.numpy().astype(np.float64)
+    dom_ad = om_arr.grad.numpy().astype(np.float64)
+    dw0_ad = w0_arr.grad.numpy().astype(np.float64)
+    dw1_ad = w1_arr.grad.numpy().astype(np.float64)
+    dr0a_ad = r0a_arr.grad.numpy().astype(np.float64)
+    dr0b_ad = r0b_arr.grad.numpy().astype(np.float64)
+    dtc_ad = tc_arr.grad.numpy().astype(np.float64)
+    dts_ad = ts_arr.grad.numpy().astype(np.float64)
+
+    e = float(flex_rod._ROD_SMOOTH)
+    gam = float((1.0 + e * e) ** 0.5)
+
+    def _ref64(om, w0, w1, r0a, r0b, tc, ts, fz_a=False, fz_b=False):
+      kt = float(np.hypot(tc, ts))
+      ra = 0.0 if fz_a else float(np.hypot(om[0], om[1]))
+      has_ra = (not fz_a) and (ra * ra >= MJ_MINVAL * MJ_MINVAL)
+      na = (om[:2] / ra) if has_ra else np.zeros(2)
+      if r0a > 0.0:
+        if has_ra:
+          rsa = float(np.hypot(ra, e * r0a))
+          sa, alpa, ua, csa = 1.0 - gam * r0a / rsa, gam / rsa, e * r0a / rsa, ra / rsa
+        else:
+          sa, alpa, ua, csa = 1.0 - gam / e, (gam / e) / r0a, 1.0, 0.0
+      else:
+        sa, alpa, ua, csa = 1.0, 0.0, 1.0, 0.0
+
+      rb = 0.0 if fz_b else float(np.hypot(om[2], om[3]))
+      has_rb = (not fz_b) and (rb * rb >= MJ_MINVAL * MJ_MINVAL)
+      nb = (om[2:] / rb) if has_rb else np.zeros(2)
+      if r0b > 0.0:
+        if has_rb:
+          rsb = float(np.hypot(rb, e * r0b))
+          sb, alpb, ub, csb = 1.0 - gam * r0b / rsb, gam / rsb, e * r0b / rsb, rb / rsb
+        else:
+          sb, alpb, ub, csb = 1.0 - gam / e, (gam / e) / r0b, 1.0, 0.0
+      else:
+        sb, alpb, ub, csb = 1.0, 0.0, 1.0, 0.0
+
+      nta, ntb = alpa * om[:2], alpb * om[2:]
+      rad_ma = ua * ua if has_ra else 1.0
+      rad_mb = ub * ub if has_rb else 1.0
+      Pa = np.outer(na, na)
+      Qa = np.eye(2) - Pa if has_ra else np.eye(2)
+      Ma = alpa * (Qa + rad_ma * Pa)
+      Pb = np.outer(nb, nb)
+      Qb = np.eye(2) - Pb if has_rb else np.eye(2)
+      Mb = alpb * (Qb + rad_mb * Pb)
+
+      T = np.array([[tc, -ts], [ts, tc]])
+      tba = T.T @ ntb
+      tab = T @ nta
+      da = kt * nta - tba
+      db = kt * ntb - tab
+      Mada = Ma @ da
+      Mbdb = Mb @ db
+      g = np.concatenate([2.0 * w0 * sa * om[:2] + 2.0 * Mada, 2.0 * w1 * sb * om[2:] + 2.0 * Mbdb])
+
+      tanga = max(0.0, sa) if r0a > 0.0 else 1.0
+      rada = max(0.0, 1.0 - (gam / e) * (ua**3)) if r0a > 0.0 else 1.0
+      tangb = max(0.0, sb) if r0b > 0.0 else 1.0
+      radb = max(0.0, 1.0 - (gam / e) * (ub**3)) if r0b > 0.0 else 1.0
+      Wka = np.zeros((2, 2)) if (r0a > 0.0 and not has_ra) else 2.0 * w0 * (tanga * Qa + rada * Pa)
+      Wkb = np.zeros((2, 2)) if (r0b > 0.0 and not has_rb) else 2.0 * w1 * (tangb * Qb + radb * Pb)
+      Kab = -2.0 * Ma @ T.T @ Mb
+      Wk = np.block([[Wka + 2.0 * kt * (Ma @ Ma), Kab], [Kab.T, Wkb + 2.0 * kt * (Mb @ Mb)]])
+
+      Wda = 2.0 * w0 * (Pa if has_ra else np.eye(2))
+      Wdb = 2.0 * w1 * (Pb if has_rb else np.eye(2))
+      qd = np.zeros(4)
+      if has_ra and has_rb and r0a > 0.0 and r0b > 0.0:
+        scla, sclb = alpa * csb, alpb * csa
+        qd = np.array([scla * na[1], -scla * na[0], -sclb * nb[1], sclb * nb[0]])
+      Wd = np.block([[Wda, np.zeros((2, 2))], [np.zeros((2, 2)), Wdb]]) + 2.0 * kt * np.outer(qd, qd)
+      return g, Wk, Wd
+
+    for i, (label, *_, kind) in enumerate(cases):
+      om64 = om_np[i].astype(np.float64)
+      w064, w164 = float(w0_np[i]), float(w1_np[i])
+      r0a64, r0b64 = float(r0a_np[i]), float(r0b_np[i])
+      tc64, ts64 = float(tc_np[i]), float(ts_np[i])
+      wg64 = wg_np[i].astype(np.float64)
+      wwk64 = wwk_np[i].astype(np.float64)
+      wwd64 = wwd_np[i].astype(np.float64)
+      fz_a = kind in ("zero_a", "zero_ab")
+      fz_b = kind in ("zero_b", "zero_ab")
+
+      def _phi64(omv, w0v, w1v, r0av, r0bv, tcv, tsv):
+        gv, wkv, wdv = _ref64(omv, w0v, w1v, r0av, r0bv, tcv, tsv, fz_a=fz_a, fz_b=fz_b)
+        return float(np.dot(wg64, gv) + np.sum(wwk64 * wkv) + np.sum(wwd64 * wdv))
+
+      def _dphi64(args_p, args_m):
+        gp, wkp, wdp = _ref64(*args_p, fz_a=fz_a, fz_b=fz_b)
+        gm, wkm, wdm = _ref64(*args_m, fz_a=fz_a, fz_b=fz_b)
+        return float(np.dot(wg64, gp - gm) + np.sum(wwk64 * (wkp - wkm)) + np.sum(wwd64 * (wdp - wdm)))
+
+      with self.subTest(case=label):
+        if kind == "finite_only":
+          for arr in (
+            g_ad[i],
+            wk_ad[i],
+            wd_ad[i],
+            dom_ad[i],
+            dw0_ad[i],
+            dw1_ad[i],
+            dr0a_ad[i],
+            dr0b_ad[i],
+            dtc_ad[i],
+            dts_ad[i],
+          ):
+            self.assertTrue(np.isfinite(arr).all())
+          continue
+        g_ref, wk_ref, wd_ref = _ref64(om64, w064, w164, r0a64, r0b64, tc64, ts64, fz_a=fz_a, fz_b=fz_b)
+        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(wk_ad[i], wk_ref, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(wd_ad[i], wd_ref, rtol=1e-5, atol=1e-7)
+
+        fd_om = np.zeros(4)
+        for j in range(4):
+          dp = np.zeros(4)
+          dp[j] = 1e-7
+          fd_om[j] = (
+            _dphi64((om64 + dp, w064, w164, r0a64, r0b64, tc64, ts64), (om64 - dp, w064, w164, r0a64, r0b64, tc64, ts64)) / 2e-7
+          )
+        self._assert_grad(f"{label}_om", dom_ad[i], fd_om)
+        fd_w0 = (
+          _dphi64((om64, w064 + 1.0, w164, r0a64, r0b64, tc64, ts64), (om64, w064 - 1.0, w164, r0a64, r0b64, tc64, ts64)) / 2.0
+        )
+        fd_w1 = (
+          _dphi64((om64, w064, w164 + 1.0, r0a64, r0b64, tc64, ts64), (om64, w064, w164 - 1.0, r0a64, r0b64, tc64, ts64)) / 2.0
+        )
+        self.assertAlmostEqual(dw0_ad[i], fd_w0, delta=1e-4 * abs(fd_w0) + 1e-7)
+        self.assertAlmostEqual(dw1_ad[i], fd_w1, delta=1e-4 * abs(fd_w1) + 1e-7)
+
+        if r0a64 == 0.0:
+          self.assertEqual(dr0a_ad[i], 0.0)
+        elif kind in ("tiny_a", "tiny_ab"):
+          eps = 1e-7
+          fd_r0a = (
+            -3.0 * _phi64(om64, w064, w164, r0a64, r0b64, tc64, ts64)
+            + 4.0 * _phi64(om64, w064, w164, r0a64 + eps, r0b64, tc64, ts64)
+            - _phi64(om64, w064, w164, r0a64 + 2.0 * eps, r0b64, tc64, ts64)
+          ) / (2.0 * eps)
+          self.assertGreater(abs(fd_r0a), 1e-2)
+          self.assertAlmostEqual(dr0a_ad[i], fd_r0a, delta=1e-4 * abs(fd_r0a) + 1e-7)
+        else:
+          eps = min(1e-6, 1e-2 * r0a64)
+          fd_r0a = _dphi64(
+            (om64, w064, w164, r0a64 + eps, r0b64, tc64, ts64), (om64, w064, w164, r0a64 - eps, r0b64, tc64, ts64)
+          ) / (2.0 * eps)
+          self.assertAlmostEqual(dr0a_ad[i], fd_r0a, delta=1e-4 * abs(fd_r0a) + 1e-7)
+
+        if r0b64 == 0.0:
+          self.assertEqual(dr0b_ad[i], 0.0)
+        elif kind in ("tiny_b", "tiny_ab"):
+          eps = 1e-7
+          fd_r0b = (
+            -3.0 * _phi64(om64, w064, w164, r0a64, r0b64, tc64, ts64)
+            + 4.0 * _phi64(om64, w064, w164, r0a64, r0b64 + eps, tc64, ts64)
+            - _phi64(om64, w064, w164, r0a64, r0b64 + 2.0 * eps, tc64, ts64)
+          ) / (2.0 * eps)
+          self.assertGreater(abs(fd_r0b), 1e-2)
+          self.assertAlmostEqual(dr0b_ad[i], fd_r0b, delta=1e-4 * abs(fd_r0b) + 1e-7)
+        else:
+          eps = min(1e-6, 1e-2 * r0b64)
+          fd_r0b = _dphi64(
+            (om64, w064, w164, r0a64, r0b64 + eps, tc64, ts64), (om64, w064, w164, r0a64, r0b64 - eps, tc64, ts64)
+          ) / (2.0 * eps)
+          self.assertAlmostEqual(dr0b_ad[i], fd_r0b, delta=1e-4 * abs(fd_r0b) + 1e-7)
+
+        eps_t = 1e-6
+        fd_tc = _dphi64(
+          (om64, w064, w164, r0a64, r0b64, tc64 + eps_t, ts64), (om64, w064, w164, r0a64, r0b64, tc64 - eps_t, ts64)
+        ) / (2.0 * eps_t)
+        fd_ts = _dphi64(
+          (om64, w064, w164, r0a64, r0b64, tc64, ts64 + eps_t), (om64, w064, w164, r0a64, r0b64, tc64, ts64 - eps_t)
+        ) / (2.0 * eps_t)
+        self.assertAlmostEqual(dtc_ad[i], fd_tc, delta=1e-4 * abs(fd_tc) + 1e-7)
+        self.assertAlmostEqual(dts_ad[i], fd_ts, delta=1e-4 * abs(fd_ts) + 1e-7)
+
+  def test_1d_rod_hinge_diff(self):
+    """Direct value and reverse-mode FD check of _rod_hinge_diff on valid and degenerate cases."""
+    rng = np.random.default_rng(419)
+    cases = [
+      ("general_3d", [0.0, 0.0, 0.0], [0.11, 0.02, -0.01], [0.19, 0.09, 0.05], True),
+      ("straight", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.22, 0.0, 0.0], True),
+      ("sharp_bend", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.01, 0.025, 0.01], True),
+      ("degen_l0", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.1, 0.05, 0.0], False),
+      ("degen_l1", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0], False),
+      ("folded_180", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.0], False),
+    ]
+    n = len(cases)
+    xa_np = np.array([c[1] for c in cases], dtype=np.float32)
+    xv_np = np.array([c[2] for c in cases], dtype=np.float32)
+    xb_np = np.array([c[3] for c in cases], dtype=np.float32)
+    wkb_np = rng.standard_normal((n, 3)).astype(np.float32)
+    wa0_np = rng.standard_normal((n, 3, 3)).astype(np.float32)
+    wa1_np = rng.standard_normal((n, 3, 3)).astype(np.float32)
+
+    xa_arr = wp.array(xa_np, dtype=wp.vec3, requires_grad=True)
+    xv_arr = wp.array(xv_np, dtype=wp.vec3, requires_grad=True)
+    xb_arr = wp.array(xb_np, dtype=wp.vec3, requires_grad=True)
+    ok_out = wp.zeros(n, dtype=bool)
+    kb_out = wp.zeros(n, dtype=wp.vec3)
+    a0_out = wp.zeros(n, dtype=wp.mat33)
+    a1_out = wp.zeros(n, dtype=wp.mat33)
+    phi_out = wp.zeros(n, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+      wp.launch(
+        _rod_hinge_test_kernel,
+        dim=n,
+        inputs=[
+          xa_arr,
+          xv_arr,
+          xb_arr,
+          wp.array(wkb_np, dtype=wp.vec3),
+          wp.array(wa0_np, dtype=wp.mat33),
+          wp.array(wa1_np, dtype=wp.mat33),
+        ],
+        outputs=[ok_out, kb_out, a0_out, a1_out, phi_out],
+      )
+    phi_out.grad.fill_(1.0)
+    tape.backward()
+
+    def _skew(v):
+      return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+    def _hinge64(xa, xv, xb):
+      e0, e1 = xv - xa, xb - xv
+      l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
+      denom = l0 * l1 + float(np.dot(e0, e1))
+      kb = (2.0 / denom) * np.cross(e0, e1)
+      g0 = (l1 / l0) * e0 + e1
+      g1 = (l0 / l1) * e1 + e0
+      A0 = (-2.0 * _skew(e1) - np.outer(kb, g0)) / denom
+      A1 = (2.0 * _skew(e0) - np.outer(kb, g1)) / denom
+      return kb, A0, A1
+
+    ok_np = ok_out.numpy()
+    kb_ad = kb_out.numpy().astype(np.float64)
+    a0_ad = a0_out.numpy().astype(np.float64)
+    a1_ad = a1_out.numpy().astype(np.float64)
+    dxa_ad = xa_arr.grad.numpy().astype(np.float64)
+    dxv_ad = xv_arr.grad.numpy().astype(np.float64)
+    dxb_ad = xb_arr.grad.numpy().astype(np.float64)
+
+    for i, (label, *_, want_ok) in enumerate(cases):
+      with self.subTest(case=label):
+        self.assertEqual(bool(ok_np[i]), want_ok)
+        if not want_ok:
+          np.testing.assert_array_equal(kb_ad[i], 0.0)
+          np.testing.assert_array_equal(dxa_ad[i], 0.0)
+          np.testing.assert_array_equal(dxv_ad[i], 0.0)
+          np.testing.assert_array_equal(dxb_ad[i], 0.0)
+          continue
+        xa64, xv64, xb64 = xa_np[i].astype(np.float64), xv_np[i].astype(np.float64), xb_np[i].astype(np.float64)
+        kb_r, a0_r, a1_r = _hinge64(xa64, xv64, xb64)
+        np.testing.assert_allclose(kb_ad[i], kb_r, rtol=1e-5, atol=1e-6 * max(1.0, float(np.linalg.norm(kb_r))))
+        np.testing.assert_allclose(a0_ad[i], a0_r, rtol=1e-5, atol=1e-6 * max(1.0, float(np.linalg.norm(a0_r))))
+        np.testing.assert_allclose(a1_ad[i], a1_r, rtol=1e-5, atol=1e-6 * max(1.0, float(np.linalg.norm(a1_r))))
+        wkb64, wa064, wa164 = wkb_np[i].astype(np.float64), wa0_np[i].astype(np.float64), wa1_np[i].astype(np.float64)
+
+        def _phi(pts):
+          kbv, a0v, a1v = _hinge64(pts[0], pts[1], pts[2])
+          return float(np.dot(wkb64, kbv) + np.sum(wa064 * a0v) + np.sum(wa164 * a1v))
+
+        fd = _central(_phi, np.stack([xa64, xv64, xb64]), np.full((3, 3), 1e-6))
+        self._assert_grad(f"{label}_grad", np.stack([dxa_ad[i], dxv_ad[i], dxb_ad[i]]), fd)
+
+  def test_1d_rod_pair_diff(self):
+    """Direct value and reverse-mode FD check of _rod_pair_diff on both orthogonals branches."""
+    rng = np.random.default_rng(421)
+    cases = [
+      ("3d_ey_small", [0.0, 0.0, 0.0], [0.1, 0.02, 0.01], [0.21, 0.04, -0.02], [0.29, 0.11, 0.04], True),
+      ("3d_ey_large", [0.0, 0.0, 0.0], [0.02, 0.1, 0.01], [0.04, 0.22, -0.02], [0.11, 0.30, 0.05], True),
+      ("planar_straight", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.3, 0.0, 0.0], True),
+      ("degen_oka", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.0], [0.1, 0.1, 0.0], False),
+      ("degen_okb", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.05, 0.0], [0.1, 0.0, 0.0], False),
+      ("degen_ledge", [0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.05, 0.0], False),
+    ]
+    n = len(cases)
+    pts_np = [np.array([c[k] for c in cases], dtype=np.float32) for k in (1, 2, 3, 4)]
+    wom_np = rng.standard_normal((n, 4)).astype(np.float32)
+    wj_np = [rng.standard_normal((n, 4, 3)).astype(np.float32) for _ in range(4)]
+
+    x_arrs = [wp.array(p, dtype=wp.vec3, requires_grad=True) for p in pts_np]
+    ok_out = wp.zeros(n, dtype=bool)
+    om_out = wp.zeros(n, dtype=wp.vec4)
+    j_outs = [wp.zeros(n, dtype=mat43) for _ in range(4)]
+    phi_out = wp.zeros(n, dtype=float, requires_grad=True)
+
+    with wp.Tape() as tape:
+      wp.launch(
+        _rod_pair_test_kernel,
+        dim=n,
+        inputs=[*x_arrs, wp.array(wom_np, dtype=wp.vec4), *(wp.array(w, dtype=mat43) for w in wj_np)],
+        outputs=[ok_out, om_out, *j_outs, phi_out],
+      )
+    phi_out.grad.fill_(1.0)
+    tape.backward()
+
+    def _skew(v):
+      return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+    def _hinge64(xa, xv, xb):
+      e0, e1 = xv - xa, xb - xv
+      l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
+      denom = l0 * l1 + float(np.dot(e0, e1))
+      kb = (2.0 / denom) * np.cross(e0, e1)
+      g0, g1 = (l1 / l0) * e0 + e1, (l0 / l1) * e1 + e0
+      return kb, (-2.0 * _skew(e1) - np.outer(kb, g0)) / denom, (2.0 * _skew(e0) - np.outer(kb, g1)) / denom
+
+    def _pair64(p0, p1, p2, p3):
+      kba, A0, A1 = _hinge64(p0, p1, p2)
+      kbb, B0, B1 = _hinge64(p1, p2, p3)
+      t = (p2 - p1) / np.linalg.norm(p2 - p1)
+      ref = np.array([0.0, 1.0, 0.0]) if (-0.5 < t[1] < 0.5) else np.array([0.0, 0.0, 1.0])
+      u = ref - t * np.dot(t, ref)
+      u = u / np.linalg.norm(u)
+      v = np.cross(t, u)
+      om = np.array([np.dot(kba, u), np.dot(kba, v), np.dot(kbb, u), np.dot(kbb, v)])
+      ua0, va0 = A0.T @ u, A0.T @ v
+      ua1, va1 = A1.T @ u, A1.T @ v
+      ub0, vb0 = B0.T @ u, B0.T @ v
+      ub1, vb1 = B1.T @ u, B1.T @ v
+      z3 = np.zeros(3)
+      J0 = np.stack([-ua0, -va0, z3, z3])
+      J1 = np.stack([ua0 - ua1, va0 - va1, -ub0, -vb0])
+      J2 = np.stack([ua1, va1, ub0 - ub1, vb0 - vb1])
+      J3 = np.stack([z3, z3, ub1, vb1])
+      return om, (J0, J1, J2, J3)
+
+    ok_np = ok_out.numpy()
+    om_ad = om_out.numpy().astype(np.float64)
+    j_ads = [j.numpy().astype(np.float64) for j in j_outs]
+    dx_ads = [x.grad.numpy().astype(np.float64) for x in x_arrs]
+
+    for i, (label, *_, want_ok) in enumerate(cases):
+      with self.subTest(case=label):
+        self.assertEqual(bool(ok_np[i]), want_ok)
+        if not want_ok:
+          np.testing.assert_array_equal(om_ad[i], 0.0)
+          for dx in dx_ads:
+            np.testing.assert_array_equal(dx[i], 0.0)
+          continue
+        p64 = np.stack([p[i].astype(np.float64) for p in pts_np])
+        om_r, js_r = _pair64(p64[0], p64[1], p64[2], p64[3])
+        np.testing.assert_allclose(om_ad[i], om_r, rtol=1e-5, atol=1e-6)
+        for k in range(4):
+          np.testing.assert_allclose(j_ads[k][i], js_r[k], rtol=1e-5, atol=1e-5)
+        wom64 = wom_np[i].astype(np.float64)
+        wj64 = [w[i].astype(np.float64) for w in wj_np]
+
+        def _phi(pts):
+          omv, jsv = _pair64(pts[0], pts[1], pts[2], pts[3])
+          return float(np.dot(wom64, omv) + sum(np.sum(wj64[k] * jsv[k]) for k in range(4)))
+
+        fd = _central(_phi, p64, np.full((4, 3), 1e-6))
+        self._assert_grad(f"{label}_grad", np.stack([dx[i] for dx in dx_ads]), fd)
+
+  def test_1d_rod_pt_diff_and_adj(self):
+    """Direct FD check of _rod_pt_diff (AD) and _adj_rod_pt (analytic VJP) across all branches."""
+    rng = np.random.default_rng(431)
+
+    def _unit(v):
+      v = np.asarray(v, dtype=np.float64)
+      return v / np.linalg.norm(v)
+
+    t_id = _unit([0.6, -0.5, 0.62])
+    u_id = _unit(np.cross(t_id, [0.0, 1.0, 0.0]))
+    t_f1, t_t1 = _unit([0.8, 0.4, -0.45]), _unit([-0.2, 0.7, 0.68])
+    u_1 = _unit(np.cross(t_f1, [0.3, -0.7, 0.6]))
+    t_f2, t_t2 = _unit([1.0, 0.0, 0.0]), _unit([-0.985, 0.14, 0.1])
+    u_2 = _unit([0.0, 0.6, 0.8])
+    t_f3, t_t3 = _unit([0.6, -0.8, 0.0]), _unit([-0.6, 0.8, 0.0])  # antipodal -> denom == 0
+    u_3 = _unit([0.8, 0.6, 0.0])
+    # Degenerate nu2 == 0: u_in parallel to t_from + t_to makes u_raw == 0.
+    t_f4, t_t4 = _unit([1.0, 0.0, 0.0]), _unit([0.0, 1.0, 0.0])
+    u_4 = _unit(t_f4 + t_t4)
+
+    cases = [
+      ("identical", t_id, t_id, u_id, True),
+      ("general_3d", t_f1, t_t1, u_1, True),
+      ("large_170deg", t_f2, t_t2, u_2, True),
+      ("antipodal", t_f3, t_t3, u_3, False),
+      ("degen_nu2", t_f4, t_t4, u_4, False),
+    ]
+    n = len(cases)
+    tf_np = np.array([c[1] for c in cases], dtype=np.float32)
+    tt_np = np.array([c[2] for c in cases], dtype=np.float32)
+    ui_np = np.array([c[3] for c in cases], dtype=np.float32)
+    wu_np = rng.standard_normal((n, 3)).astype(np.float32)
+    wv_np = rng.standard_normal((n, 3)).astype(np.float32)
+
+    # 1) _rod_pt_diff with both u and v cotangents (plus wv=0 below to compare _adj_rod_pt).
+    tf_a = wp.array(tf_np, dtype=wp.vec3, requires_grad=True)
+    tt_a = wp.array(tt_np, dtype=wp.vec3, requires_grad=True)
+    ui_a = wp.array(ui_np, dtype=wp.vec3, requires_grad=True)
+    ok_out = wp.zeros(n, dtype=bool)
+    u_out = wp.zeros(n, dtype=wp.vec3)
+    v_out = wp.zeros(n, dtype=wp.vec3)
+    phi_out = wp.zeros(n, dtype=float, requires_grad=True)
+    with wp.Tape() as tape:
+      wp.launch(
+        _rod_pt_test_kernel,
+        dim=n,
+        inputs=[tf_a, tt_a, ui_a, wp.array(wu_np, dtype=wp.vec3), wp.array(wv_np, dtype=wp.vec3)],
+        outputs=[ok_out, u_out, v_out, phi_out],
+      )
+    phi_out.grad.fill_(1.0)
+    tape.backward()
+
+    # 2) _adj_rod_pt analytic VJP (for u_out only) vs _rod_pt_diff with wv = 0.
+    tf_u = wp.array(tf_np, dtype=wp.vec3, requires_grad=True)
+    tt_u = wp.array(tt_np, dtype=wp.vec3, requires_grad=True)
+    ui_u = wp.array(ui_np, dtype=wp.vec3, requires_grad=True)
+    phi_u = wp.zeros(n, dtype=float, requires_grad=True)
+    with wp.Tape() as tape_u:
+      wp.launch(
+        _rod_pt_test_kernel,
+        dim=n,
+        inputs=[tf_u, tt_u, ui_u, wp.array(wu_np, dtype=wp.vec3), wp.zeros(n, dtype=wp.vec3)],
+        outputs=[wp.zeros(n, dtype=bool), wp.zeros(n, dtype=wp.vec3), wp.zeros(n, dtype=wp.vec3), phi_u],
+      )
+    phi_u.grad.fill_(1.0)
+    tape_u.backward()
+
+    ok_adj = wp.zeros(n, dtype=bool)
+    u_adj = wp.zeros(n, dtype=wp.vec3)
+    tf_bar = wp.zeros(n, dtype=wp.vec3)
+    tt_bar = wp.zeros(n, dtype=wp.vec3)
+    ui_bar = wp.zeros(n, dtype=wp.vec3)
+    wp.launch(
+      _rod_pt_adj_kernel,
+      dim=n,
+      inputs=[
+        wp.array(tf_np, dtype=wp.vec3),
+        wp.array(tt_np, dtype=wp.vec3),
+        wp.array(ui_np, dtype=wp.vec3),
+        wp.array(wu_np, dtype=wp.vec3),
+      ],
+      outputs=[ok_adj, u_adj, tf_bar, tt_bar, ui_bar],
+    )
+
+    def _pt64(tf, tt, ui):
+      denom = 1.0 + float(np.dot(tf, tt))
+      ur = ui - (float(np.dot(tt, ui)) / denom) * (tf + tt)
+      u = ur / np.linalg.norm(ur)
+      return u, np.cross(tt, u)
+
+    ok_np = ok_out.numpy()
+    u_np_out = u_out.numpy().astype(np.float64)
+    v_np_out = v_out.numpy().astype(np.float64)
+    g_uv = (tf_a.grad.numpy().astype(np.float64), tt_a.grad.numpy().astype(np.float64), ui_a.grad.numpy().astype(np.float64))
+    g_u_ad = (tf_u.grad.numpy().astype(np.float64), tt_u.grad.numpy().astype(np.float64), ui_u.grad.numpy().astype(np.float64))
+    g_u_adj = (tf_bar.numpy().astype(np.float64), tt_bar.numpy().astype(np.float64), ui_bar.numpy().astype(np.float64))
+
+    for i, (label, *_, want_ok) in enumerate(cases):
+      with self.subTest(case=label):
+        self.assertEqual(bool(ok_np[i]), want_ok)
+        self.assertEqual(bool(ok_adj.numpy()[i]), want_ok)
+        if not want_ok:
+          np.testing.assert_array_equal(u_np_out[i], 0.0)
+          for k in range(3):
+            np.testing.assert_array_equal(g_uv[k][i], 0.0)
+            np.testing.assert_array_equal(g_u_adj[k][i], 0.0)
+          continue
+        x64 = np.stack([tf_np[i], tt_np[i], ui_np[i]]).astype(np.float64)
+        u_r, v_r = _pt64(x64[0], x64[1], x64[2])
+        np.testing.assert_allclose(u_np_out[i], u_r, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(v_np_out[i], v_r, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(u_adj.numpy()[i], u_r, rtol=1e-5, atol=1e-6)
+        wu64, wv64 = wu_np[i].astype(np.float64), wv_np[i].astype(np.float64)
+
+        fd_uv = _central(
+          lambda x: float(np.dot(wu64, _pt64(x[0], x[1], x[2])[0]) + np.dot(wv64, _pt64(x[0], x[1], x[2])[1])),
+          x64,
+          np.full((3, 3), 1e-6),
+        )
+        self._assert_grad(f"{label}_pt_diff", np.stack([g_uv[k][i] for k in range(3)]), fd_uv)
+        fd_u = _central(lambda x: float(np.dot(wu64, _pt64(x[0], x[1], x[2])[0])), x64, np.full((3, 3), 1e-6))
+        self._assert_grad(f"{label}_adj_pt", np.stack([g_u_adj[k][i] for k in range(3)]), fd_u)
+        np.testing.assert_allclose(
+          np.stack([g_u_adj[k][i] for k in range(3)]),
+          np.stack([g_u_ad[k][i] for k in range(3)]),
+          rtol=1e-5,
+          atol=1e-6,
+        )
+
+  def test_1d_small_rest_curvature(self):
+    """Small r0/kb0 centerline loops, rings, and stars match C FD and agree across CPU and GPU."""
+    on_cuda = wp.get_device().is_cuda
+
+    def _run_device(mjm, q0, v0, cot_q, cot_v, device):
+      mjd = mujoco.MjData(mjm)
+      with wp.ScopedDevice(device):
+        m = mjw.put_model(mjm)
+        d0 = mjw.put_data(mjm, mjd, nworld=1, nvmax=mjm.nv)
+        d1 = mjw.put_data(mjm, mjd, nworld=1, nvmax=mjm.nv)
+        d0.qpos.assign(q0[None].astype(np.float32))
+        d0.qvel.assign(v0[None].astype(np.float32))
+        d0.qpos.requires_grad = True
+        d0.qvel.requires_grad = True
+        d1.qpos.requires_grad = True
+        d1.qvel.requires_grad = True
+        m.flex_bending.requires_grad = True
+        with wp.Tape() as tape:
+          mjw.step(m, d0, d1)
+        d1.qpos.grad.assign(cot_q[None].astype(np.float32))
+        d1.qvel.grad.assign(cot_v[None].astype(np.float32))
+        tape.backward()
+        return d0.qpos.grad.numpy()[0].astype(np.float64), m.flex_bending.grad.numpy().astype(np.float64)
+
+    def _c_loss(mjm, q0, v0, cot_q, cot_v):
+      mjc = copy.deepcopy(mjm)
+      mjc.opt.tolerance = 1e-13
+      mjc.opt.iterations = 500
+      mjd = mujoco.MjData(mjc)
+      mujoco.mj_resetData(mjc, mjd)
+      mjd.qpos[:] = q0
+      mjd.qvel[:] = v0
+      mujoco.mj_step(mjc, mjd)
+      return float(np.dot(mjd.qpos, cot_q) + np.dot(mjd.qvel, cot_v))
+
+    rng = np.random.default_rng(7)
+
+    # 1) Stock XML gentle-curve closed hinge-pair loop (r0 ~ 2e-4).
+    with self.subTest(case="gentle_loop"):
+      xml_gentle = """
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="CG" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="loop" type="direct" dim="1" radius="0.01" mass="0.1"
+                    point="0 0 1  0.1 0 1  0.2 1e-5 1  0.3 0 1  0.2 0.2 1  0 0.2 1"
+                    element="0 1  1 2  2 3  3 4  4 5  5 0">
+            <elasticity young="1e5" poisson="0.3" damping="0.02"/><contact selfcollide="none"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+      mjm = mujoco.MjModel.from_xml_string(xml_gentle)
+      q0 = mjm.qpos0 + 0.01 * rng.standard_normal(mjm.nq)
+      v0 = 0.1 * rng.standard_normal(mjm.nv)
+      cq, cv = rng.standard_normal(mjm.nq), rng.standard_normal(mjm.nv)
+      dq, db = _run_device(mjm, q0, v0, cq, cv, wp.get_device())
+      nh = int(mjm.flex_bending[0])
+      _, idx = min(
+        (float(mjm.flex_bending[1 + ROD_HINGE_SIZE * h + s]), 1 + ROD_HINGE_SIZE * h + s)
+        for h in range(nh)
+        for s in (6, 7)
+        if mjm.flex_bending[1 + ROD_HINGE_SIZE * h + s] > 0
+      )
+      eps = 1e-6
+      mp, mm = copy.deepcopy(mjm), copy.deepcopy(mjm)
+      mp.flex_bending[idx] += eps
+      mm.flex_bending[idx] -= eps
+      cfd = (_c_loss(mp, q0, v0, cq, cv) - _c_loss(mm, q0, v0, cq, cv)) / (2.0 * eps)
+      self.assertLess(abs(db[idx] - cfd) / abs(cfd), _REL_TOL)
+      if on_cuda:
+        dq_cpu, db_cpu = _run_device(mjm, q0, v0, cq, cv, "cpu")
+        self.assertLess(np.linalg.norm(dq - dq_cpu) / np.linalg.norm(dq_cpu), 1e-5)
+        self.assertLess(np.linalg.norm(db - db_cpu) / np.linalg.norm(db_cpu), 1e-5)
+
+    # 2) Stock ring hinge-pair sweep over small r0a down to 1e-20.
+    mjm_r = mujoco.MjModel.from_xml_string(_RING_XML)
+    qr = mjm_r.qpos0 + 0.02 * rng.standard_normal(mjm_r.nq)
+    vr = 0.5 * rng.standard_normal(mjm_r.nv)
+    cqr, cvr = rng.standard_normal(mjm_r.nq), rng.standard_normal(mjm_r.nv)
+    # Reference right-hand C-FD slope at r0a -> 0+ (valid across r0a <= 1e-6).
+    eps_r = 1e-6
+    mr0 = copy.deepcopy(mjm_r)
+    mr0.flex_bending[1 + 6] = 1e-12
+    mr1 = copy.deepcopy(mjm_r)
+    mr1.flex_bending[1 + 6] = 1e-12 + eps_r
+    mr2 = copy.deepcopy(mjm_r)
+    mr2.flex_bending[1 + 6] = 1e-12 + 2.0 * eps_r
+    cfd_r_lim = (
+      -3.0 * _c_loss(mr0, qr, vr, cqr, cvr) + 4.0 * _c_loss(mr1, qr, vr, cqr, cvr) - _c_loss(mr2, qr, vr, cqr, cvr)
+    ) / (2.0 * eps_r)
+    for r0_val in (1e-4, 1e-6, 1e-8, 1e-10, 1e-16, 1e-20):
+      with self.subTest(case=f"ring_r0a_{r0_val:.0e}"):
+        mc = copy.deepcopy(mjm_r)
+        mc.flex_bending[1 + 6] = r0_val
+        dq, db = _run_device(mc, qr, vr, cqr, cvr, wp.get_device())
+        self.assertTrue(np.isfinite(dq).all())
+        self.assertTrue(np.isfinite(db).all())
+        if r0_val >= 1e-16:
+          self.assertLess(abs(db[1 + 6] - cfd_r_lim) / abs(cfd_r_lim), _REL_TOL)
+        else:
+          # At r0a=1e-20, unpatched forward passive.py overflows (ra/r0a)^2 (~0.3% shift).
+          self.assertLess(abs(db[1 + 6] - cfd_r_lim) / abs(cfd_r_lim), 1e-2)
+        if on_cuda:
+          dq_cpu, db_cpu = _run_device(mc, qr, vr, cqr, cvr, "cpu")
+          self.assertLess(np.linalg.norm(dq - dq_cpu) / np.linalg.norm(dq_cpu), 1e-5)
+          self.assertLess(np.linalg.norm(db - db_cpu) / np.linalg.norm(db_cpu), 1e-5)
+
+    # 3) Stock star single-hinge sweep over small kb0 down to 1e-21.
+    xml_star = """
+    <mujoco>
+      <option integrator="discrete" timestep="0.005" solver="Newton" iterations="200" tolerance="1e-10">
+        <flag contact="disable"/>
+      </option>
+      <worldbody>
+        <flexcomp name="star" type="direct" dim="1" radius="0.01" mass="0.1"
+                  point="0 0 1  0.1 0 1  0.2 0.04 1.02  0.3 0.09 1.05  0.1 0.1 1.01  0.12 0.2 1.05"
+                  element="0 1  1 2  2 3  1 4  4 5">
+          <elasticity young="1e5" poisson="0.3" damping="0.02"/><contact selfcollide="none"/><pin id="0"/>
+        </flexcomp>
+      </worldbody>
+    </mujoco>
+    """
+    mjm_s = mujoco.MjModel.from_xml_string(xml_star)
+    qs = mjm_s.qpos0 + 0.01 * rng.standard_normal(mjm_s.nq)
+    vs = 0.1 * rng.standard_normal(mjm_s.nv)
+    cqs, cvs = rng.standard_normal(mjm_s.nq), rng.standard_normal(mjm_s.nv)
+    eps_s = 1e-6
+    ms0 = copy.deepcopy(mjm_s)
+    ms0.flex_bending[1 + 6] = 1e-12
+    ms1 = copy.deepcopy(mjm_s)
+    ms1.flex_bending[1 + 6] = 1e-12 + eps_s
+    ms2 = copy.deepcopy(mjm_s)
+    ms2.flex_bending[1 + 6] = 1e-12 + 2.0 * eps_s
+    cfd_s_lim = (
+      -3.0 * _c_loss(ms0, qs, vs, cqs, cvs) + 4.0 * _c_loss(ms1, qs, vs, cqs, cvs) - _c_loss(ms2, qs, vs, cqs, cvs)
+    ) / (2.0 * eps_s)
+    for kb0_val in (1e-4, 1e-15, 1e-18, 1e-20, 1e-21):
+      with self.subTest(case=f"star_kb0_{kb0_val:.0e}"):
+        mc = copy.deepcopy(mjm_s)
+        mc.flex_bending[1 + 6] = kb0_val
+        dq, db = _run_device(mc, qs, vs, cqs, cvs, wp.get_device())
+        self.assertTrue(np.isfinite(dq).all())
+        self.assertTrue(np.isfinite(db).all())
+        self.assertGreater(abs(db[1 + 6]), 1e-4)
+        self.assertLess(abs(db[1 + 6] - cfd_s_lim) / abs(cfd_s_lim), _REL_TOL)
+        if on_cuda:
+          dq_cpu, db_cpu = _run_device(mc, qs, vs, cqs, cvs, "cpu")
+          self.assertLess(np.linalg.norm(dq - dq_cpu) / np.linalg.norm(dq_cpu), 1e-5)
+          self.assertLess(np.linalg.norm(db - db_cpu) / np.linalg.norm(db_cpu), 1e-5)
+
+  def test_1d_near_minval_kb_large_scale(self):
+    """Near-MJ_MINVAL planar curvature with 1e18 cotangent scale stays finite in backward."""
+    mjm, mjd, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.005" solver="Newton" iterations="200" tolerance="1e-10">
+          <flag contact="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="rod" type="direct" dim="1" radius="0.008" mass="0.1"
+                    point="0 0 1  0.1 0 1  0.2 0 1  0.3 0 1" element="0 1  1 2  2 3">
+            <elasticity young="1e5" poisson="0.3" damping="0.02" section="box" sectionsize="0.02 0.008"/>
+            <contact selfcollide="none"/><pin id="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    for dy in (0.0, 1e-16, 1e-15, 1e-13, 1e-6):
+      with self.subTest(dy=dy):
+        d0 = mjw.put_data(mjm, mjd, nworld=1, nvmax=mjm.nv)
+        d1 = mjw.put_data(mjm, mjd, nworld=1, nvmax=mjm.nv)
+        q = mjm.qpos0.copy()
+        q[4] += dy
+        v = np.zeros(mjm.nv)
+        v[4] = 0.2
+        d0.qpos.assign(q[None].astype(np.float32))
+        d0.qvel.assign(v[None].astype(np.float32))
+        d0.qpos.requires_grad = True
+        d0.qvel.requires_grad = True
+        d1.qpos.requires_grad = True
+        d1.qvel.requires_grad = True
+        with wp.Tape() as tape:
+          mjw.step(m, d0, d1)
+        d1.qpos.grad.fill_(1e18)
+        d1.qvel.grad.fill_(1e18)
+        tape.backward()
+        self.assertTrue(np.isfinite(d1.qpos.numpy()).all())
+        self.assertTrue(np.isfinite(d0.qpos.grad.numpy()).all())
+        self.assertTrue(np.isfinite(d0.qvel.grad.numpy()).all())
 
 
 def _edit_bending(m, index, value):

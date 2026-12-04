@@ -48,7 +48,7 @@ wp.set_module_options({"enable_backward": True})
 # (matches passive._ROD_SMOOTH).
 _ROD_SMOOTH = 1.0e-4
 
-_BENDING_SURVEY_SCALARS = ("nflex", "nflexrodhinge", "nefmK")
+_BENDING_SURVEY_SCALARS = ("nflex", "nflexbending", "nflexrodhinge", "nefmK")
 _BENDING_SURVEY_ARRAYS = (
   "body_weldid",
   "body_dofnum",
@@ -80,6 +80,74 @@ _BENDING_CACHE: dict[
 
 
 @wp.func
+def _hypot2(a: float, b: float) -> float:
+  """Overflow-safe sqrt(a^2 + b^2) with exact smooth VJP and midpoint subgradient 0 at (0, 0)."""
+  aa = wp.abs(a)
+  ab = wp.abs(b)
+  m = wp.max(aa, ab)
+  if m == 0.0:
+    return 0.0
+  sa = aa / m
+  sb = ab / m
+  return m * wp.sqrt(sa * sa + sb * sb)
+
+
+@wp.func_grad(_hypot2)
+def _adj_hypot2(a: float, b: float, ret_bar: float):
+  aa = wp.abs(a)
+  ab = wp.abs(b)
+  m = wp.max(aa, ab)
+  if m > 0.0:
+    sa = a / m
+    sb = b / m
+    h = wp.sqrt(sa * sa + sb * sb)
+    wp.adjoint[a] += ret_bar * (sa / h)
+    wp.adjoint[b] += ret_bar * (sb / h)
+
+
+@wp.func
+def _norm_vec3(v: wp.vec3) -> float:
+  """Euclidean norm |v| with single-division VJP (|v| >= MJ_MINVAL)."""
+  return wp.sqrt(wp.dot(v, v))
+
+
+@wp.func_grad(_norm_vec3)
+def _adj_norm_vec3(v: wp.vec3, ret_bar: float):
+  r = wp.sqrt(wp.dot(v, v))
+  wp.adjoint[v] += ret_bar * (v / r)
+
+
+@wp.func
+def _unit_vec3(v: wp.vec3) -> wp.vec3:
+  """Unit direction v / |v| with single-division VJP (|v| >= MJ_MINVAL)."""
+  return v / wp.sqrt(wp.dot(v, v))
+
+
+@wp.func_grad(_unit_vec3)
+def _adj_unit_vec3(v: wp.vec3, ret_bar: wp.vec3):
+  r = wp.sqrt(wp.dot(v, v))
+  n = v / r
+  wp.adjoint[v] += (ret_bar - wp.dot(ret_bar, n) * n) / r
+
+
+@wp.func
+def _unit_vec2(x: float, y: float) -> wp.vec2:
+  """Unit 2D direction (x, y) / hypot(x, y) with single-division VJP (hypot >= MJ_MINVAL)."""
+  r = _hypot2(x, y)
+  return wp.vec2(x / r, y / r)
+
+
+@wp.func_grad(_unit_vec2)
+def _adj_unit_vec2(x: float, y: float, ret_bar: wp.vec2):
+  r = _hypot2(x, y)
+  nx = x / r
+  ny = y / r
+  dot_bn = ret_bar[0] * nx + ret_bar[1] * ny
+  wp.adjoint[x] += (ret_bar[0] - dot_bn * nx) / r
+  wp.adjoint[y] += (ret_bar[1] - dot_bn * ny) / r
+
+
+@wp.func
 def _rod_hinge_diff(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> tuple[bool, wp.vec3, wp.mat33, wp.mat33]:
   """Branch- and sqrt-safe curvature binormal matching passive._rod_hinge for Warp AD."""
   e0 = xv - xa
@@ -88,8 +156,8 @@ def _rod_hinge_diff(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> tuple[bool, wp.vec
   l1_sq = wp.dot(e1, e1)
   if l0_sq < MJ_MINVAL * MJ_MINVAL or l1_sq < MJ_MINVAL * MJ_MINVAL:
     return False, wp.vec3(0.0), wp.mat33(0.0), wp.mat33(0.0)
-  l0 = wp.sqrt(l0_sq)
-  l1 = wp.sqrt(l1_sq)
+  l0 = _norm_vec3(e0)
+  l1 = _norm_vec3(e1)
   denom = l0 * l1 + wp.dot(e0, e1)
   if denom < MJ_MINVAL:
     return False, wp.vec3(0.0), wp.mat33(0.0), wp.mat33(0.0)
@@ -104,7 +172,7 @@ def _rod_hinge_diff(xa: wp.vec3, xv: wp.vec3, xb: wp.vec3) -> tuple[bool, wp.vec
 
 @wp.func
 def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3, wp.mat33, wp.mat33]:
-  """Branch-safe single-hinge weights avoiding 0/0 gradients at kb == 0 or kb0 == 0."""
+  """Branch-safe single-hinge weights avoiding 0/0 and small-kb0 overflow/underflow."""
   r2 = wp.dot(kb, kb)
   I3 = wp.identity(n=3, dtype=float)
   Wd = (2.0 * k) * I3
@@ -112,27 +180,32 @@ def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3,
   r = float(0.0)
   has_r = r2 >= MJ_MINVAL * MJ_MINVAL
   if has_r:
-    r = wp.sqrt(r2)
-    n = kb / r
+    r = _norm_vec3(kb)
+    n = _unit_vec3(kb)
     nn = wp.outer(n, n)
     Wd = (2.0 * k) * nn
 
   if kb0 == 0.0:
     return (2.0 * k) * kb, (2.0 * k) * I3, Wd
 
-  e2 = wp.static(_ROD_SMOOTH * _ROD_SMOOTH)
+  eps_root = wp.static(_ROD_SMOOTH)
   gam = wp.static((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5)
-  c = r / kb0
-  rho2 = c * c + e2
-  rho = wp.sqrt(rho2)
-  s = 1.0 - gam / rho
+  gam_over_e = wp.static(((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5) / _ROD_SMOOTH)
+  if not has_r:
+    return (2.0 * k * (1.0 - gam_over_e)) * kb, wp.mat33(0.0), Wd
+
+  # Parameterize via rs = sqrt(r^2 + (e*kb0)^2) = kb0 * rho so small kb0 > 0 never overflows
+  # (r / kb0)^2 or underflows 1 / rho^3 in float32 AD.
+  er0 = eps_root * kb0
+  rs = _hypot2(r, er0)
+  inv_rs = 1.0 / rs
+  s = 1.0 - (gam * kb0) * inv_rs
   g = (2.0 * k * s) * kb
 
-  Wk = wp.mat33(0.0)
-  if has_r:
-    tang = wp.max(0.0, s)
-    rad = wp.max(0.0, 1.0 - gam * e2 / (rho * rho2))
-    Wk = (2.0 * k) * (tang * (I3 - nn) + rad * nn)
+  u = er0 * inv_rs
+  tang = wp.max(0.0, s)
+  rad = wp.max(0.0, 1.0 - gam_over_e * (u * u * u))
+  Wk = (2.0 * k) * (tang * (I3 - nn) + rad * nn)
   return g, Wk, Wd
 
 
@@ -143,7 +216,7 @@ def _orthogonals_diff(a: wp.vec3) -> tuple[wp.vec3, wp.vec3]:
   if not (-0.5 < a[1] and a[1] < 0.5):
     ref = wp.vec3(0.0, 0.0, 1.0)
   b_raw = ref - a * wp.dot(a, ref)
-  b = b_raw / wp.sqrt(wp.dot(b_raw, b_raw))
+  b = _unit_vec3(b_raw)
   c = wp.cross(a, b)
   return b, c
 
@@ -158,8 +231,7 @@ def _rod_pair_diff(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3) -> tuple[
   if not oka or not okb or ledge_sq < MJ_MINVAL * MJ_MINVAL:
     return False, wp.vec4(0.0), mat43(), mat43(), mat43(), mat43()
 
-  ledge = wp.sqrt(ledge_sq)
-  u, v = _orthogonals_diff(edge / ledge)
+  u, v = _orthogonals_diff(_unit_vec3(edge))
   om = wp.vec4(wp.dot(kba, u), wp.dot(kba, v), wp.dot(kbb, u), wp.dot(kbb, v))
 
   ua0 = wp.transpose(A0) * u
@@ -183,15 +255,12 @@ def _rod_pair_diff(x0: wp.vec3, x1: wp.vec3, x2: wp.vec3, x3: wp.vec3) -> tuple[
 def _rod_pair_weights_diff(
   om: wp.vec4, w0: float, w1: float, r0a: float, r0b: float, tc: float, ts: float
 ) -> tuple[wp.vec4, wp.mat44, wp.mat44]:
-  """Branch-safe hinge-pair weights avoiding wp.where 0/0 gradients."""
-  kt2 = tc * tc + ts * ts
-  kt = float(0.0)
-  if kt2 > 0.0:
-    kt = wp.sqrt(kt2)
+  """Branch-safe hinge-pair weights avoiding wp.where 0/0 and small-r0 cancellation."""
+  kt = _hypot2(tc, ts)
 
-  e2 = wp.static(_ROD_SMOOTH * _ROD_SMOOTH)
-  gam = wp.static((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5)
   eps_root = wp.static(_ROD_SMOOTH)
+  gam = wp.static((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5)
+  gam_over_e = wp.static(((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5) / _ROD_SMOOTH)
 
   ra2 = om[0] * om[0] + om[1] * om[1]
   has_ra = ra2 >= MJ_MINVAL * MJ_MINVAL
@@ -199,20 +268,26 @@ def _rod_pair_weights_diff(
   na0 = float(0.0)
   na1 = float(0.0)
   if has_ra:
-    ra = wp.sqrt(ra2)
-    na0 = om[0] / ra
-    na1 = om[1] / ra
-  ca = float(0.0)
-  rho2a = e2
-  rhoa = eps_root
+    ra = _hypot2(om[0], om[1])
+    na = _unit_vec2(om[0], om[1])
+    na0 = na[0]
+    na1 = na[1]
   sa = float(1.0)
   alpa = float(0.0)
+  ua = float(1.0)
+  cs_a = float(0.0)
   if r0a > 0.0:
-    ca = ra / r0a
-    rho2a = ca * ca + e2
-    rhoa = wp.sqrt(rho2a)
-    sa = 1.0 - gam / rhoa
-    alpa = gam / (rhoa * r0a)
+    if has_ra:
+      er0a = eps_root * r0a
+      rsa = _hypot2(ra, er0a)
+      inv_rsa = 1.0 / rsa
+      sa = 1.0 - (gam * r0a) * inv_rsa
+      alpa = gam * inv_rsa
+      ua = er0a * inv_rsa
+      cs_a = ra * inv_rsa
+    else:
+      sa = 1.0 - gam_over_e
+      alpa = gam_over_e / r0a
 
   rb2 = om[2] * om[2] + om[3] * om[3]
   has_rb = rb2 >= MJ_MINVAL * MJ_MINVAL
@@ -220,20 +295,26 @@ def _rod_pair_weights_diff(
   nb0 = float(0.0)
   nb1 = float(0.0)
   if has_rb:
-    rb = wp.sqrt(rb2)
-    nb0 = om[2] / rb
-    nb1 = om[3] / rb
-  cb = float(0.0)
-  rho2b = e2
-  rhob = eps_root
+    rb = _hypot2(om[2], om[3])
+    nb = _unit_vec2(om[2], om[3])
+    nb0 = nb[0]
+    nb1 = nb[1]
   sb = float(1.0)
   alpb = float(0.0)
+  ub = float(1.0)
+  cs_b = float(0.0)
   if r0b > 0.0:
-    cb = rb / r0b
-    rho2b = cb * cb + e2
-    rhob = wp.sqrt(rho2b)
-    sb = 1.0 - gam / rhob
-    alpb = gam / (rhob * r0b)
+    if has_rb:
+      er0b = eps_root * r0b
+      rsb = _hypot2(rb, er0b)
+      inv_rsb = 1.0 / rsb
+      sb = 1.0 - (gam * r0b) * inv_rsb
+      alpb = gam * inv_rsb
+      ub = er0b * inv_rsb
+      cs_b = rb * inv_rsb
+    else:
+      sb = 1.0 - gam_over_e
+      alpb = gam_over_e / r0b
 
   nta0 = alpa * om[0]
   nta1 = alpa * om[1]
@@ -244,7 +325,7 @@ def _rod_pair_weights_diff(
   na_perp0 = float(1.0)
   na_perp1 = float(1.0)
   if has_ra:
-    rad_ma = e2 / rho2a
+    rad_ma = ua * ua
     na_perp0 = na1 * na1
     na_perp1 = na0 * na0
   Ma00 = alpa * (na_perp0 + rad_ma * na0 * na0)
@@ -255,7 +336,7 @@ def _rod_pair_weights_diff(
   nb_perp0 = float(1.0)
   nb_perp1 = float(1.0)
   if has_rb:
-    rad_mb = e2 / rho2b
+    rad_mb = ub * ub
     nb_perp0 = nb1 * nb1
     nb_perp1 = nb0 * nb0
   Mb00 = alpb * (nb_perp0 + rad_mb * nb0 * nb0)
@@ -296,30 +377,20 @@ def _rod_pair_weights_diff(
   rada = float(1.0)
   if r0a > 0.0:
     tanga = wp.max(0.0, sa)
-    rada = wp.max(0.0, 1.0 - gam * e2 / (rhoa * rho2a))
+    rada = wp.max(0.0, 1.0 - gam_over_e * (ua * ua * ua))
   tangb = float(1.0)
   radb = float(1.0)
   if r0b > 0.0:
     tangb = wp.max(0.0, sb)
-    radb = wp.max(0.0, 1.0 - gam * e2 / (rhob * rho2b))
+    radb = wp.max(0.0, 1.0 - gam_over_e * (ub * ub * ub))
 
-  if r0a > 0.0 and not has_ra:
-    Wka00 = float(0.0)
-    Wka01 = float(0.0)
-    Wka11 = float(0.0)
-  else:
-    Wka00 = 2.0 * w0 * (tanga * na_perp0 + rada * na0 * na0)
-    Wka01 = 2.0 * w0 * (rada - tanga) * na0 * na1
-    Wka11 = 2.0 * w0 * (tanga * na_perp1 + rada * na1 * na1)
+  Wka00 = 2.0 * w0 * (tanga * na_perp0 + rada * na0 * na0)
+  Wka01 = 2.0 * w0 * (rada - tanga) * na0 * na1
+  Wka11 = 2.0 * w0 * (tanga * na_perp1 + rada * na1 * na1)
 
-  if r0b > 0.0 and not has_rb:
-    Wkb00 = float(0.0)
-    Wkb01 = float(0.0)
-    Wkb11 = float(0.0)
-  else:
-    Wkb00 = 2.0 * w1 * (tangb * nb_perp0 + radb * nb0 * nb0)
-    Wkb01 = 2.0 * w1 * (radb - tangb) * nb0 * nb1
-    Wkb11 = 2.0 * w1 * (tangb * nb_perp1 + radb * nb1 * nb1)
+  Wkb00 = 2.0 * w1 * (tangb * nb_perp0 + radb * nb0 * nb0)
+  Wkb01 = 2.0 * w1 * (radb - tangb) * nb0 * nb1
+  Wkb11 = 2.0 * w1 * (tangb * nb_perp1 + radb * nb1 * nb1)
 
   Ma2_00 = Ma00 * Ma00 + Ma01 * Ma01
   Ma2_01 = Ma00 * Ma01 + Ma01 * Ma11
@@ -378,8 +449,8 @@ def _rod_pair_weights_diff(
 
   qd = wp.vec4(0.0)
   if has_ra and has_rb and r0a > 0.0 and r0b > 0.0:
-    scla_d = alpa * (cb / rhob)
-    sclb_d = alpb * (ca / rhoa)
+    scla_d = alpa * cs_b
+    sclb_d = alpb * cs_a
     qd = wp.vec4(scla_d * na1, -scla_d * na0, -sclb_d * nb1, sclb_d * nb0)
 
   Wd = wp.mat44(
@@ -507,8 +578,7 @@ def _rod_pt_diff(t_from: wp.vec3, t_to: wp.vec3, u_in: wp.vec3) -> tuple[bool, w
   nu2 = wp.dot(u_raw, u_raw)
   if nu2 < MJ_MINVAL * MJ_MINVAL:
     return False, wp.vec3(0.0), wp.vec3(0.0)
-  nu = wp.sqrt(nu2)
-  u_out = u_raw / nu
+  u_out = _unit_vec3(u_raw)
   v_out = wp.cross(t_to, u_out)
   return True, u_out, v_out
 
@@ -913,8 +983,8 @@ def _flex1d_chain_phi(deterministic: bool = False):
     _ok_kb, kb, A0, A1 = _rod_hinge_diff(x0, x1, x2)
     e0_vec = x1 - x0
     e1_vec = x2 - x1
-    l0 = wp.sqrt(wp.dot(e0_vec, e0_vec))
-    l1 = wp.sqrt(wp.dot(e1_vec, e1_vec))
+    l0 = _norm_vec3(e0_vec)
+    l1 = _norm_vec3(e1_vec)
 
     v0_dir = wp.cross(t0, u0)
     v1_dir = wp.cross(t1, u1)
@@ -965,7 +1035,7 @@ def _flex1d_chain_phi(deterministic: bool = False):
     if r_kb2 < MJ_MINVAL * MJ_MINVAL:
       Wd_h = Wd_iso
     else:
-      n_kb = kb / wp.sqrt(r_kb2)
+      n_kb = _unit_vec3(kb)
       Wd_h = wp.dot(n_kb, Wd_iso * n_kb) * wp.outer(n_kb, n_kb)
 
     u_vel = A0 * (xv1 - xv0) + A1 * (xv2 - xv1)
@@ -1243,6 +1313,12 @@ def _rod_bending_survey(
   hadr = flex_rod_hingeadr[f]
   h_idx = hingeid - hadr
 
+  n_bend = flex_bending.shape[0]
+  if badr < 0 or badr >= n_bend or adr < 0 or adr + wp.static(ROD_HINGE_SIZE) > n_bend:
+    # Order-independent monotonic flag (0 -> 1).
+    wp.atomic_max(survey_out, 1, f, 1)  # kernel_analyzer: ignore[atomic]
+    return
+
   nonfinite = not wp.isfinite(flex_bending[badr])
   for s in range(10):
     if not wp.isfinite(flex_bending[adr + s]):
@@ -1369,6 +1445,12 @@ def bending_reasons(m: Model) -> list[str]:
   """
   if m.nflex == 0 or m.nflexrodhinge == 0:
     return []
+  if m.flex_bending.ndim != 1 or m.flex_bending.shape[0] < m.nflexbending or m.flex_bending.shape[0] == 0:
+    return [f"1D rods with flex_bending array size ({m.flex_bending.shape}) smaller than nflexbending ({m.nflexbending})"]
+  if m.flex_rodhinge_map.ndim != 1 or m.flex_rodhinge_map.shape[0] < m.nflexrodhinge:
+    return [
+      f"1D rods with flex_rodhinge_map array size ({m.flex_rodhinge_map.shape}) smaller than nflexrodhinge ({m.nflexrodhinge})"
+    ]
   key = flex.cache_key(m, _BENDING_SURVEY_SCALARS, _BENDING_SURVEY_ARRAYS)
   cached = _BENDING_CACHE.get(key)
   if cached is not None and flex.refs_match(m, _BENDING_SURVEY_ARRAYS, cached[0]):
