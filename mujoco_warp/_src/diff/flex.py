@@ -2484,9 +2484,9 @@ def _stiffness_reasons(m: Model) -> list[str]:
   """
   if m.nflex > 0 and m.nflexelem > 0 and m.nflexstiffness > 0:
     if m.flex_stiffness.ndim != 1 or m.flex_stiffness.shape[0] < m.nflexstiffness:
-      return [f"flex_stiffness array size ({m.flex_stiffness.shape}) smaller than nflexstiffness ({m.nflexstiffness})"]
+      return [f"invalid flex_stiffness shape ({m.flex_stiffness.shape}); expected 1D of length >= {m.nflexstiffness}"]
   if m.nflex > 0 and m.nflexedge > 0 and (m.flexedge_length0.ndim != 1 or m.flexedge_length0.shape[0] < m.nflexedge):
-    return [f"flexedge_length0 array size ({m.flexedge_length0.shape}) smaller than nflexedge ({m.nflexedge})"]
+    return [f"invalid flexedge_length0 shape ({m.flexedge_length0.shape}); expected 1D of length >= {m.nflexedge}"]
   key = cache_key(m, _STIFFNESS_SURVEY_SCALARS, _STIFFNESS_SURVEY_ARRAYS)
   cached = _STIFFNESS_CACHE.get(key)
   if cached is not None and refs_match(m, _STIFFNESS_SURVEY_ARRAYS, cached[0]):
@@ -2534,7 +2534,7 @@ def _damping_reasons(m: Model) -> list[str]:
   if m.nflex == 0:
     return []
   if m.flex_damping.ndim != 1 or m.flex_damping.shape[0] < m.nflex:
-    return [f"flex_damping array size ({m.flex_damping.shape}) smaller than nflex ({m.nflex})"]
+    return [f"invalid flex_damping shape ({m.flex_damping.shape}); expected 1D of length >= {m.nflex}"]
   key = cache_key(m, _DAMPING_SURVEY_SCALARS, _DAMPING_SURVEY_ARRAYS)
   cached = _DAMPING_CACHE.get(key)
   if cached is not None and refs_match(m, _DAMPING_SURVEY_ARRAYS, cached[0]):

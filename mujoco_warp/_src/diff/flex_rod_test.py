@@ -129,6 +129,19 @@ def _central(fn, x0, steps, mask=None):
   return grad
 
 
+def _skew(v):
+  return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+
+
+def _hinge64(xa, xv, xb):
+  e0, e1 = xv - xa, xb - xv
+  l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
+  denom = l0 * l1 + float(np.dot(e0, e1))
+  kb = (2.0 / denom) * np.cross(e0, e1)
+  g0, g1 = (l1 / l0) * e0 + e1, (l0 / l1) * e1 + e0
+  return kb, (-2.0 * _skew(e1) - np.outer(kb, g0)) / denom, (2.0 * _skew(e0) - np.outer(kb, g1)) / denom
+
+
 @wp.kernel(enable_backward=False)
 def _orthogonals_vjp_kernel(
   # In:
@@ -1073,7 +1086,7 @@ class FlexRodDiffTest(parameterized.TestCase):
       testcase_name="chain_v3_frac_neg",
       reason="inconsistent flex_bending hinge header, vertex indices, or mode tags",
       xml=_BOX_CHAIN_XML,
-      mutate=lambda m, _d, _do: _edit_bending(m, 4, -0.5),
+      mutate=lambda m, _d, _do: _edit_bending(m, 4, -1.5),
     ),
     dict(
       testcase_name="star_v3_frac_neg_neg_stiff",
@@ -1130,28 +1143,38 @@ class FlexRodDiffTest(parameterized.TestCase):
       mutate=lambda m, _d, _do: _reparent_first_twist(m, 1),
     ),
     dict(
+      testcase_name="offset_jnt_pos",
+      reason="joints other than flex vertex slide joints and 1D rod twist hinges",
+      mutate=lambda m, _d, _do: _offset_first_twist_jnt_pos(m),
+    ),
+    dict(
+      testcase_name="offset_body_ipos",
+      reason="joints other than flex vertex slide joints and 1D rod twist hinges",
+      mutate=lambda m, _d, _do: _offset_first_twist_body_ipos(m),
+    ),
+    dict(
       testcase_name="empty_bending",
-      reason="flex_bending array size",
+      reason="invalid flex_bending shape",
       mutate=lambda m, _d, _do: setattr(m, "flex_bending", wp.zeros(0, dtype=float)),
     ),
     dict(
       testcase_name="short_bending",
-      reason="flex_bending array size",
+      reason="invalid flex_bending shape",
       mutate=lambda m, _d, _do: setattr(m, "flex_bending", wp.zeros(5, dtype=float)),
     ),
     dict(
       testcase_name="empty_rodhinge_map",
-      reason="flex_rodhinge_map array size",
+      reason="invalid flex_rodhinge_map shape",
       mutate=lambda m, _d, _do: setattr(m, "flex_rodhinge_map", wp.zeros(0, dtype=wp.vec2i)),
     ),
     dict(
       testcase_name="empty_damping",
-      reason="flex_damping array size",
+      reason="invalid flex_damping shape",
       mutate=lambda m, _d, _do: setattr(m, "flex_damping", wp.zeros(0, dtype=float)),
     ),
     dict(
       testcase_name="empty_length0",
-      reason="flexedge_length0 array size",
+      reason="invalid flexedge_length0 shape",
       mutate=lambda m, _d, _do: setattr(m, "flexedge_length0", wp.zeros(0, dtype=float)),
     ),
   )
@@ -2090,6 +2113,8 @@ class FlexRodDiffTest(parameterized.TestCase):
       ("small_kb0_1e18", [0.4, -0.3, 0.35], 1.5, 1e-18, "tiny_kb0"),
       ("small_kb0_1e20", [0.4, -0.3, 0.35], 1.5, 1e-20, "tiny_kb0"),
       ("small_kb0_1e21", [0.4, -0.3, 0.35], 1.5, 1e-21, "tiny_kb0"),
+      ("sub_minval_1e16", [0.0, 1e-16, 0.0], 1.5, 1e-18, "sub_minval"),
+      ("sub_minval_3d_1e20", [3e-20, -4e-20, 5e-20], 1.5, 1e-22, "sub_minval"),
       ("minval_kb0_0_scale1e18", [0.0, 0.0, 2e-15], 1.5, 0.0, "minval_scale"),
       ("minval_kb0_pos_scale1e18", [0.0, 0.0, 2e-15], 1.5, 0.5, "minval_scale"),
     ]
@@ -2149,15 +2174,17 @@ class FlexRodDiffTest(parameterized.TestCase):
       Wd = 2.0 * k * (nn if has_r else I3)
       if kb0 == 0.0:
         return 2.0 * k * kb, 2.0 * k * I3, Wd
-      if not has_r:
+      if r == 0.0:
         return 2.0 * k * (1.0 - gam / e) * kb, np.zeros((3, 3)), Wd
       rs = float(np.hypot(r, e * kb0))
       s = 1.0 - gam * kb0 / rs
       g = 2.0 * k * s * kb
-      u = (e * kb0) / rs
-      tang = max(0.0, s)
-      rad = max(0.0, 1.0 - (gam / e) * (u**3))
-      Wk = 2.0 * k * (tang * (I3 - nn) + rad * nn)
+      Wk = np.zeros((3, 3))
+      if has_r:
+        u = (e * kb0) / rs
+        tang = max(0.0, s)
+        rad = max(0.0, 1.0 - (gam / e) * (u**3))
+        Wk = 2.0 * k * (tang * (I3 - nn) + rad * nn)
       return g, Wk, Wd
 
     for i, (label, _, _, _, kind) in enumerate(cases):
@@ -2172,6 +2199,11 @@ class FlexRodDiffTest(parameterized.TestCase):
         gv, wkv, wdv = _ref64(kbv, kv, kb0v, frozen_zero_r=frozen_zero_r)
         return float(np.dot(wg64, gv) + np.sum(wwk64 * wkv) + np.sum(wwd64 * wdv))
 
+      def _dphi64(args_p, args_m, frozen_zero_r=False):
+        gp, wkp, wdp = _ref64(*args_p, frozen_zero_r=frozen_zero_r)
+        gm, wkm, wdm = _ref64(*args_m, frozen_zero_r=frozen_zero_r)
+        return float(np.dot(wg64, gp - gm) + np.sum(wwk64 * (wkp - wkm)) + np.sum(wwd64 * (wdp - wdm)))
+
       with self.subTest(case=label):
         if kind == "minval_scale":
           self.assertTrue(np.isfinite(dkb_ad[i]).all())
@@ -2179,16 +2211,20 @@ class FlexRodDiffTest(parameterized.TestCase):
           self.assertTrue(np.isfinite(dkb0_ad[i]))
           continue
         g_ref, wk_ref, wd_ref = _ref64(kb64, k64, kb064)
-        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=1e-7)
+        g_atol = 0.0 if kind == "sub_minval" else 1e-7
+        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=g_atol)
         np.testing.assert_allclose(wk_ad[i], wk_ref, rtol=1e-5, atol=1e-7)
         np.testing.assert_allclose(wd_ad[i], wd_ref, rtol=1e-5, atol=1e-7)
 
         frozen_r = kind == "zero_kb" or (kind == "zero_kb0" and float(np.linalg.norm(kb64)) == 0.0)
-        fd_kb = _central(lambda x: _phi64(x, k64, kb064, frozen_zero_r=frozen_r), kb64, np.full(3, 1e-7))
+        kb_step = 1e-4 * float(np.linalg.norm(kb64)) if kind == "sub_minval" else 1e-7
+        fd_kb = np.zeros(3)
+        for j in range(3):
+          dp = np.zeros(3)
+          dp[j] = kb_step
+          fd_kb[j] = _dphi64((kb64 + dp, k64, kb064), (kb64 - dp, k64, kb064), frozen_zero_r=frozen_r) / (2.0 * kb_step)
         self._assert_grad(f"{label}_kb", dkb_ad[i], fd_kb)
-        fd_k = (
-          _phi64(kb64, k64 + 1e-6, kb064, frozen_zero_r=frozen_r) - _phi64(kb64, k64 - 1e-6, kb064, frozen_zero_r=frozen_r)
-        ) / 2e-6
+        fd_k = _dphi64((kb64, k64 + 1e-6, kb064), (kb64, k64 - 1e-6, kb064), frozen_zero_r=frozen_r) / 2e-6
         self.assertAlmostEqual(dk_ad[i], fd_k, delta=1e-4 * abs(fd_k) + 1e-7)
 
         if kind in ("zero_kb0", "zero_kb"):
@@ -2201,8 +2237,8 @@ class FlexRodDiffTest(parameterized.TestCase):
           self.assertGreater(abs(fd_kb0), 1e-2)
           self.assertAlmostEqual(dkb0_ad[i], fd_kb0, delta=1e-4 * abs(fd_kb0) + 1e-7)
         else:
-          eps = min(1e-7, 1e-2 * kb064)
-          fd_kb0 = (_phi64(kb64, k64, kb064 + eps) - _phi64(kb64, k64, kb064 - eps)) / (2.0 * eps)
+          eps = min(1e-7, 1e-4 * kb064)
+          fd_kb0 = _dphi64((kb64, k64, kb064 + eps), (kb64, k64, kb064 - eps)) / (2.0 * eps)
           self.assertAlmostEqual(dkb0_ad[i], fd_kb0, delta=1e-4 * abs(fd_kb0) + 1e-7)
 
   def test_1d_rod_pair_weights_diff(self):
@@ -2230,6 +2266,9 @@ class FlexRodDiffTest(parameterized.TestCase):
       ("small_r0b_1e8", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 1e-8, 0.4, -0.2, "tiny_b"),
       ("small_r0b_1e21", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 1e-21, 0.4, -0.2, "tiny_b"),
       ("small_both_1e20", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 1e-20, 1e-20, 0.4, -0.2, "tiny_ab"),
+      ("zero_stiff_collinear_r0_1e16", [0.0, 0.0, 0.0, 0.0], 0.0, 0.0, 1e-16, 0.25, 0.0, 0.0, "zero_ab"),
+      ("zero_stiff_collinear_r0_1e20", [0.0, 0.0, 0.0, 0.0], 0.0, 0.0, 1e-20, 1e-20, 0.0, 0.0, "zero_ab"),
+      ("sub_minval_tiny_r0", [1e-16, 0.0, 0.0, -1e-16], 1.2, 1.5, 1e-18, 1e-18, 0.8e-34, 0.6e-34, "sub_minval"),
       ("extreme_tc_1e20", [0.5, -0.3, -0.4, 0.45], 1.2, 1.5, 0.3, 0.25, 1e20, 0.0, "finite_only"),
       ("minval_om_scale1e12", [2e-15, 0.0, 0.4, -0.3], 1.2, 1.5, 0.3, 0.25, 0.4, -0.2, "finite_only"),
     ]
@@ -2249,6 +2288,8 @@ class FlexRodDiffTest(parameterized.TestCase):
         wg_np[i] *= 1e12
         wwk_np[i] *= 1e12
         wwd_np[i] *= 1e12
+      elif c[0] == "zero_stiff_collinear_r0_1e20":
+        wwk_np[i] *= 1e-20
 
     om_arr = wp.array(om_np, dtype=wp.vec4, requires_grad=True)
     w0_arr = wp.array(w0_np, dtype=float, requires_grad=True)
@@ -2303,7 +2344,7 @@ class FlexRodDiffTest(parameterized.TestCase):
       has_ra = (not fz_a) and (ra * ra >= MJ_MINVAL * MJ_MINVAL)
       na = (om[:2] / ra) if has_ra else np.zeros(2)
       if r0a > 0.0:
-        if has_ra:
+        if ra > 0.0:
           rsa = float(np.hypot(ra, e * r0a))
           sa, alpa, ua, csa = 1.0 - gam * r0a / rsa, gam / rsa, e * r0a / rsa, ra / rsa
         else:
@@ -2315,7 +2356,7 @@ class FlexRodDiffTest(parameterized.TestCase):
       has_rb = (not fz_b) and (rb * rb >= MJ_MINVAL * MJ_MINVAL)
       nb = (om[2:] / rb) if has_rb else np.zeros(2)
       if r0b > 0.0:
-        if has_rb:
+        if rb > 0.0:
           rsb = float(np.hypot(rb, e * r0b))
           sb, alpb, ub, csb = 1.0 - gam * r0b / rsb, gam / rsb, e * r0b / rsb, rb / rsb
         else:
@@ -2397,18 +2438,23 @@ class FlexRodDiffTest(parameterized.TestCase):
             self.assertTrue(np.isfinite(arr).all())
           continue
         g_ref, wk_ref, wd_ref = _ref64(om64, w064, w164, r0a64, r0b64, tc64, ts64, fz_a=fz_a, fz_b=fz_b)
-        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=1e-7)
+        g_atol = 0.0 if kind == "sub_minval" else 1e-7
+        np.testing.assert_allclose(g_ad[i], g_ref, rtol=1e-5, atol=g_atol)
         np.testing.assert_allclose(wk_ad[i], wk_ref, rtol=1e-5, atol=1e-7)
         np.testing.assert_allclose(wd_ad[i], wd_ref, rtol=1e-5, atol=1e-7)
 
+        om_step = 1e-20 if kind == "sub_minval" else 1e-7
         fd_om = np.zeros(4)
         for j in range(4):
           dp = np.zeros(4)
-          dp[j] = 1e-7
-          fd_om[j] = (
-            _dphi64((om64 + dp, w064, w164, r0a64, r0b64, tc64, ts64), (om64 - dp, w064, w164, r0a64, r0b64, tc64, ts64)) / 2e-7
-          )
-        self._assert_grad(f"{label}_om", dom_ad[i], fd_om)
+          dp[j] = om_step
+          fd_om[j] = _dphi64(
+            (om64 + dp, w064, w164, r0a64, r0b64, tc64, ts64), (om64 - dp, w064, w164, r0a64, r0b64, tc64, ts64)
+          ) / (2.0 * om_step)
+        if np.linalg.norm(fd_om) == 0.0:
+          np.testing.assert_array_equal(dom_ad[i], 0.0)
+        else:
+          self._assert_grad(f"{label}_om", dom_ad[i], fd_om)
         fd_w0 = (
           _dphi64((om64, w064 + 1.0, w164, r0a64, r0b64, tc64, ts64), (om64, w064 - 1.0, w164, r0a64, r0b64, tc64, ts64)) / 2.0
         )
@@ -2430,7 +2476,7 @@ class FlexRodDiffTest(parameterized.TestCase):
           self.assertGreater(abs(fd_r0a), 1e-2)
           self.assertAlmostEqual(dr0a_ad[i], fd_r0a, delta=1e-4 * abs(fd_r0a) + 1e-7)
         else:
-          eps = min(1e-6, 1e-2 * r0a64)
+          eps = 0.5 * r0a64 if kind == "sub_minval" else min(1e-6, 1e-2 * r0a64)
           fd_r0a = _dphi64(
             (om64, w064, w164, r0a64 + eps, r0b64, tc64, ts64), (om64, w064, w164, r0a64 - eps, r0b64, tc64, ts64)
           ) / (2.0 * eps)
@@ -2448,13 +2494,13 @@ class FlexRodDiffTest(parameterized.TestCase):
           self.assertGreater(abs(fd_r0b), 1e-2)
           self.assertAlmostEqual(dr0b_ad[i], fd_r0b, delta=1e-4 * abs(fd_r0b) + 1e-7)
         else:
-          eps = min(1e-6, 1e-2 * r0b64)
+          eps = 0.5 * r0b64 if kind == "sub_minval" else min(1e-6, 1e-2 * r0b64)
           fd_r0b = _dphi64(
             (om64, w064, w164, r0a64, r0b64 + eps, tc64, ts64), (om64, w064, w164, r0a64, r0b64 - eps, tc64, ts64)
           ) / (2.0 * eps)
           self.assertAlmostEqual(dr0b_ad[i], fd_r0b, delta=1e-4 * abs(fd_r0b) + 1e-7)
 
-        eps_t = 1e-6
+        eps_t = 1e-36 if kind == "sub_minval" else 1e-6
         fd_tc = _dphi64(
           (om64, w064, w164, r0a64, r0b64, tc64 + eps_t, ts64), (om64, w064, w164, r0a64, r0b64, tc64 - eps_t, ts64)
         ) / (2.0 * eps_t)
@@ -2508,20 +2554,6 @@ class FlexRodDiffTest(parameterized.TestCase):
       )
     phi_out.grad.fill_(1.0)
     tape.backward()
-
-    def _skew(v):
-      return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
-
-    def _hinge64(xa, xv, xb):
-      e0, e1 = xv - xa, xb - xv
-      l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
-      denom = l0 * l1 + float(np.dot(e0, e1))
-      kb = (2.0 / denom) * np.cross(e0, e1)
-      g0 = (l1 / l0) * e0 + e1
-      g1 = (l0 / l1) * e1 + e0
-      A0 = (-2.0 * _skew(e1) - np.outer(kb, g0)) / denom
-      A1 = (2.0 * _skew(e0) - np.outer(kb, g1)) / denom
-      return kb, A0, A1
 
     ok_np = ok_out.numpy()
     kb_ad = kb_out.numpy().astype(np.float64)
@@ -2585,17 +2617,6 @@ class FlexRodDiffTest(parameterized.TestCase):
       )
     phi_out.grad.fill_(1.0)
     tape.backward()
-
-    def _skew(v):
-      return np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
-
-    def _hinge64(xa, xv, xb):
-      e0, e1 = xv - xa, xb - xv
-      l0, l1 = float(np.linalg.norm(e0)), float(np.linalg.norm(e1))
-      denom = l0 * l1 + float(np.dot(e0, e1))
-      kb = (2.0 / denom) * np.cross(e0, e1)
-      g0, g1 = (l1 / l0) * e0 + e1, (l0 / l1) * e1 + e0
-      return kb, (-2.0 * _skew(e1) - np.outer(kb, g0)) / denom, (2.0 * _skew(e0) - np.outer(kb, g1)) / denom
 
     def _pair64(p0, p1, p2, p3):
       kba, A0, A1 = _hinge64(p0, p1, p2)
@@ -2876,7 +2897,7 @@ class FlexRodDiffTest(parameterized.TestCase):
         if r0_val >= 1e-16:
           self.assertLess(abs(db[1 + 6] - cfd_r_lim) / abs(cfd_r_lim), _REL_TOL)
         else:
-          # At r0a=1e-20, unpatched forward passive.py overflows (ra/r0a)^2 (~0.3% shift).
+          # At r0a=1e-20, forward passive._rod_pair_weights overflows (ra/r0a)^2 (~0.3% shift).
           self.assertLess(abs(db[1 + 6] - cfd_r_lim) / abs(cfd_r_lim), 1e-2)
         if on_cuda:
           dq_cpu, db_cpu = _run_device(mc, qr, vr, cqr, cvr, "cpu")
@@ -2992,6 +3013,23 @@ def _reparent_first_twist(m, parent_id):
   rid[b] = parent_id
   m.body_parentid.assign(pid)
   m.body_rootid.assign(rid)
+
+
+def _offset_first_twist_jnt_pos(m):
+  jtypes = m.jnt_type.numpy()
+  j = int(np.flatnonzero(jtypes == int(mujoco.mjtJoint.mjJNT_HINGE))[0])
+  pos = m.jnt_pos.numpy().copy()
+  pos[:, j, 0] = 0.05
+  m.jnt_pos.assign(pos)
+
+
+def _offset_first_twist_body_ipos(m):
+  jtypes = m.jnt_type.numpy()
+  j = int(np.flatnonzero(jtypes == int(mujoco.mjtJoint.mjJNT_HINGE))[0])
+  b = int(m.jnt_bodyid.numpy()[j])
+  ipos = m.body_ipos.numpy().copy()
+  ipos[:, b, 0] = 0.05
+  m.body_ipos.assign(ipos)
 
 
 if __name__ == "__main__":

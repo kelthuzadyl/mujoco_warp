@@ -989,10 +989,10 @@ class FlexDiffTest(parameterized.TestCase):
     spec.flexes[0].elastic3d = 1
     mjm = spec.compile()
     cases = (
-      ("empty_stiffness", "flex_stiffness", 0, "flex_stiffness array size"),
-      ("short_stiffness", "flex_stiffness", 5, "flex_stiffness array size"),
-      ("empty_damping", "flex_damping", 0, "flex_damping array size"),
-      ("empty_length0", "flexedge_length0", 0, "flexedge_length0 array size"),
+      ("empty_stiffness", "flex_stiffness", 0, "invalid flex_stiffness shape"),
+      ("short_stiffness", "flex_stiffness", 5, "invalid flex_stiffness shape"),
+      ("empty_damping", "flex_damping", 0, "invalid flex_damping shape"),
+      ("empty_length0", "flexedge_length0", 0, "invalid flexedge_length0 shape"),
     )
     for label, field, length, reason in cases:
       with self.subTest(case=label):

@@ -106,6 +106,35 @@ def _adj_hypot2(a: float, b: float, ret_bar: float):
 
 
 @wp.func
+def _hypot3(v: wp.vec3) -> float:
+  """Overflow- and underflow-safe |v| with exact smooth VJP and midpoint subgradient 0 at 0."""
+  ax = wp.abs(v[0])
+  ay = wp.abs(v[1])
+  az = wp.abs(v[2])
+  m = wp.max(wp.max(ax, ay), az)
+  if m == 0.0:
+    return 0.0
+  sx = ax / m
+  sy = ay / m
+  sz = az / m
+  return m * wp.sqrt(sx * sx + sy * sy + sz * sz)
+
+
+@wp.func_grad(_hypot3)
+def _adj_hypot3(v: wp.vec3, ret_bar: float):
+  ax = wp.abs(v[0])
+  ay = wp.abs(v[1])
+  az = wp.abs(v[2])
+  m = wp.max(wp.max(ax, ay), az)
+  if m > 0.0:
+    sx = v[0] / m
+    sy = v[1] / m
+    sz = v[2] / m
+    h = wp.sqrt(sx * sx + sy * sy + sz * sz)
+    wp.adjoint[v] += ret_bar * wp.vec3(sx / h, sy / h, sz / h)
+
+
+@wp.func
 def _norm_vec3(v: wp.vec3) -> float:
   """Euclidean norm |v| with single-division VJP (|v| >= MJ_MINVAL)."""
   return wp.sqrt(wp.dot(v, v))
@@ -184,6 +213,8 @@ def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3,
     n = _unit_vec3(kb)
     nn = wp.outer(n, n)
     Wd = (2.0 * k) * nn
+  else:
+    r = _hypot3(kb)
 
   if kb0 == 0.0:
     return (2.0 * k) * kb, (2.0 * k) * I3, Wd
@@ -191,7 +222,7 @@ def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3,
   eps_root = wp.static(_ROD_SMOOTH)
   gam = wp.static((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5)
   gam_over_e = wp.static(((1.0 + _ROD_SMOOTH * _ROD_SMOOTH) ** 0.5) / _ROD_SMOOTH)
-  if not has_r:
+  if r == 0.0:
     return (2.0 * k * (1.0 - gam_over_e)) * kb, wp.mat33(0.0), Wd
 
   # Parameterize via rs = sqrt(r^2 + (e*kb0)^2) = kb0 * rho so small kb0 > 0 never overflows
@@ -202,10 +233,12 @@ def _rod_hinge_weights_diff(kb: wp.vec3, k: float, kb0: float) -> tuple[wp.vec3,
   s = 1.0 - (gam * kb0) * inv_rs
   g = (2.0 * k * s) * kb
 
-  u = er0 * inv_rs
-  tang = wp.max(0.0, s)
-  rad = wp.max(0.0, 1.0 - gam_over_e * (u * u * u))
-  Wk = (2.0 * k) * (tang * (I3 - nn) + rad * nn)
+  Wk = wp.mat33(0.0)
+  if has_r:
+    u = er0 * inv_rs
+    tang = wp.max(0.0, s)
+    rad = wp.max(0.0, 1.0 - gam_over_e * (u * u * u))
+    Wk = (2.0 * k) * (tang * (I3 - nn) + rad * nn)
   return g, Wk, Wd
 
 
@@ -264,11 +297,10 @@ def _rod_pair_weights_diff(
 
   ra2 = om[0] * om[0] + om[1] * om[1]
   has_ra = ra2 >= MJ_MINVAL * MJ_MINVAL
-  ra = float(0.0)
+  ra = _hypot2(om[0], om[1])
   na0 = float(0.0)
   na1 = float(0.0)
   if has_ra:
-    ra = _hypot2(om[0], om[1])
     na = _unit_vec2(om[0], om[1])
     na0 = na[0]
     na1 = na[1]
@@ -277,7 +309,7 @@ def _rod_pair_weights_diff(
   ua = float(1.0)
   cs_a = float(0.0)
   if r0a > 0.0:
-    if has_ra:
+    if ra > 0.0:
       er0a = eps_root * r0a
       rsa = _hypot2(ra, er0a)
       inv_rsa = 1.0 / rsa
@@ -291,11 +323,10 @@ def _rod_pair_weights_diff(
 
   rb2 = om[2] * om[2] + om[3] * om[3]
   has_rb = rb2 >= MJ_MINVAL * MJ_MINVAL
-  rb = float(0.0)
+  rb = _hypot2(om[2], om[3])
   nb0 = float(0.0)
   nb1 = float(0.0)
   if has_rb:
-    rb = _hypot2(om[2], om[3])
     nb = _unit_vec2(om[2], om[3])
     nb0 = nb[0]
     nb1 = nb[1]
@@ -304,7 +335,7 @@ def _rod_pair_weights_diff(
   ub = float(1.0)
   cs_b = float(0.0)
   if r0b > 0.0:
-    if has_rb:
+    if rb > 0.0:
       er0b = eps_root * r0b
       rsb = _hypot2(rb, er0b)
       inv_rsb = 1.0 / rsb
@@ -376,13 +407,21 @@ def _rod_pair_weights_diff(
   tanga = float(1.0)
   rada = float(1.0)
   if r0a > 0.0:
-    tanga = wp.max(0.0, sa)
-    rada = wp.max(0.0, 1.0 - gam_over_e * (ua * ua * ua))
+    if has_ra:
+      tanga = wp.max(0.0, sa)
+      rada = wp.max(0.0, 1.0 - gam_over_e * (ua * ua * ua))
+    else:
+      tanga = float(0.0)
+      rada = float(0.0)
   tangb = float(1.0)
   radb = float(1.0)
   if r0b > 0.0:
-    tangb = wp.max(0.0, sb)
-    radb = wp.max(0.0, 1.0 - gam_over_e * (ub * ub * ub))
+    if has_rb:
+      tangb = wp.max(0.0, sb)
+      radb = wp.max(0.0, 1.0 - gam_over_e * (ub * ub * ub))
+    else:
+      tangb = float(0.0)
+      radb = float(0.0)
 
   Wka00 = 2.0 * w0 * (tanga * na_perp0 + rada * na0 * na0)
   Wka01 = 2.0 * w0 * (rada - tanga) * na0 * na1
@@ -391,14 +430,6 @@ def _rod_pair_weights_diff(
   Wkb00 = 2.0 * w1 * (tangb * nb_perp0 + radb * nb0 * nb0)
   Wkb01 = 2.0 * w1 * (radb - tangb) * nb0 * nb1
   Wkb11 = 2.0 * w1 * (tangb * nb_perp1 + radb * nb1 * nb1)
-
-  Ma2_00 = Ma00 * Ma00 + Ma01 * Ma01
-  Ma2_01 = Ma00 * Ma01 + Ma01 * Ma11
-  Ma2_11 = Ma01 * Ma01 + Ma11 * Ma11
-
-  Mb2_00 = Mb00 * Mb00 + Mb01 * Mb01
-  Mb2_01 = Mb00 * Mb01 + Mb01 * Mb11
-  Mb2_11 = Mb01 * Mb01 + Mb11 * Mb11
 
   MaTt00 = Ma00 * tc - Ma01 * ts
   MaTt01 = Ma00 * ts + Ma01 * tc
@@ -410,24 +441,52 @@ def _rod_pair_weights_diff(
   Kab10 = -2.0 * (MaTt10 * Mb00 + MaTt11 * Mb01)
   Kab11 = -2.0 * (MaTt10 * Mb01 + MaTt11 * Mb11)
 
-  Wk = wp.mat44(
-    Wka00 + 2.0 * kt * Ma2_00,
-    Wka01 + 2.0 * kt * Ma2_01,
-    Kab00,
-    Kab01,
-    Wka01 + 2.0 * kt * Ma2_01,
-    Wka11 + 2.0 * kt * Ma2_11,
-    Kab10,
-    Kab11,
-    Kab00,
-    Kab10,
-    Wkb00 + 2.0 * kt * Mb2_00,
-    Wkb01 + 2.0 * kt * Mb2_01,
-    Kab01,
-    Kab11,
-    Wkb01 + 2.0 * kt * Mb2_01,
-    Wkb11 + 2.0 * kt * Mb2_11,
-  )
+  if kt > 0.0:
+    Ma2_00 = Ma00 * Ma00 + Ma01 * Ma01
+    Ma2_01 = Ma00 * Ma01 + Ma01 * Ma11
+    Ma2_11 = Ma01 * Ma01 + Ma11 * Ma11
+
+    Mb2_00 = Mb00 * Mb00 + Mb01 * Mb01
+    Mb2_01 = Mb00 * Mb01 + Mb01 * Mb11
+    Mb2_11 = Mb01 * Mb01 + Mb11 * Mb11
+
+    Wk = wp.mat44(
+      Wka00 + 2.0 * kt * Ma2_00,
+      Wka01 + 2.0 * kt * Ma2_01,
+      Kab00,
+      Kab01,
+      Wka01 + 2.0 * kt * Ma2_01,
+      Wka11 + 2.0 * kt * Ma2_11,
+      Kab10,
+      Kab11,
+      Kab00,
+      Kab10,
+      Wkb00 + 2.0 * kt * Mb2_00,
+      Wkb01 + 2.0 * kt * Mb2_01,
+      Kab01,
+      Kab11,
+      Wkb01 + 2.0 * kt * Mb2_01,
+      Wkb11 + 2.0 * kt * Mb2_11,
+    )
+  else:
+    Wk = wp.mat44(
+      Wka00,
+      Wka01,
+      Kab00,
+      Kab01,
+      Wka01,
+      Wka11,
+      Kab10,
+      Kab11,
+      Kab00,
+      Kab10,
+      Wkb00,
+      Wkb01,
+      Kab01,
+      Kab11,
+      Wkb01,
+      Wkb11,
+    )
 
   if not has_ra:
     Wda00 = 2.0 * w0
@@ -447,12 +506,6 @@ def _rod_pair_weights_diff(
     Wdb01 = 2.0 * w1 * nb0 * nb1
     Wdb11 = 2.0 * w1 * nb1 * nb1
 
-  qd = wp.vec4(0.0)
-  if has_ra and has_rb and r0a > 0.0 and r0b > 0.0:
-    scla_d = alpa * cs_b
-    sclb_d = alpb * cs_a
-    qd = wp.vec4(scla_d * na1, -scla_d * na0, -sclb_d * nb1, sclb_d * nb0)
-
   Wd = wp.mat44(
     Wda00,
     Wda01,
@@ -470,7 +523,12 @@ def _rod_pair_weights_diff(
     0.0,
     Wdb01,
     Wdb11,
-  ) + (2.0 * kt) * wp.outer(qd, qd)
+  )
+  if kt > 0.0 and has_ra and has_rb and r0a > 0.0 and r0b > 0.0:
+    scla_d = alpa * cs_b
+    sclb_d = alpb * cs_a
+    qd = wp.vec4(scla_d * na1, -scla_d * na0, -sclb_d * nb1, sclb_d * nb0)
+    Wd = Wd + (2.0 * kt) * wp.outer(qd, qd)
 
   return g, Wk, Wd
 
@@ -610,16 +668,7 @@ def _adj_rod_pt(
 
 
 @wp.func
-def _rod_ktheta_diff(
-  # In:
-  k1: float,
-  dk: float,
-  w1_s: float,
-  w2_s: float,
-  w1_0: float,
-  w2_0: float,
-  dw2: float,
-) -> float:
+def _rod_ktheta_diff(k1: float, dk: float, w1_s: float, w2_s: float, w1_0: float, w2_0: float, dw2: float) -> float:
   """Per-edge twist-angle bending stiffness ktheta with right-hand D_+ at dk == 0."""
   # Substituting k2 = k1 + dk into k1*(w2_s^2 - dw1*w1_s) + k2*(w1_s^2 - dw2*w2_s) cancels
   # +-k1*(w1_s^2 - w2_s^2), leaving k1*(w1_0*w1_s + w2_0*w2_s) + dk*(w1_s^2 - dw2*w2_s).
@@ -853,7 +902,7 @@ def _flex1d_chain_phi(deterministic: bool = False):
     qacc_in: wp.array2d[float],
     flex_rodhinge_om0_in: wp.array2d[wp.vec2],
     # In:
-    lam_in: wp.array2d[float],
+    lam: wp.array2d[float],
     vert_pos: wp.array2d[wp.vec3],
     vert_vel: wp.array2d[wp.vec3],
     vert_lam: wp.array2d[wp.vec3],
@@ -907,8 +956,8 @@ def _flex1d_chain_phi(deterministic: bool = False):
     w1_tw = qvel_in[worldid, dof1] if dof1 >= 0 else 0.0
     a0_tw = qacc_in[worldid, dof0] if dof0 >= 0 else 0.0
     a1_tw = qacc_in[worldid, dof1] if dof1 >= 0 else 0.0
-    lam0_tw = lam_in[worldid, dof0] if dof0 >= 0 else 0.0
-    lam1_tw = lam_in[worldid, dof1] if dof1 >= 0 else 0.0
+    lam0_tw = lam[worldid, dof0] if dof0 >= 0 else 0.0
+    lam1_tw = lam[worldid, dof1] if dof1 >= 0 else 0.0
 
     k1 = flex_bending[adr + 4]
     dk = flex_bending[adr + 5]
@@ -1320,7 +1369,7 @@ def _rod_bending_survey(
     return
 
   nonfinite = not wp.isfinite(flex_bending[badr])
-  for s in range(10):
+  for s in range(wp.static(ROD_HINGE_SIZE)):
     if not wp.isfinite(flex_bending[adr + s]):
       nonfinite = True
   if nonfinite:
@@ -1446,11 +1495,9 @@ def bending_reasons(m: Model) -> list[str]:
   if m.nflex == 0 or m.nflexrodhinge == 0:
     return []
   if m.flex_bending.ndim != 1 or m.flex_bending.shape[0] < m.nflexbending or m.flex_bending.shape[0] == 0:
-    return [f"1D rods with flex_bending array size ({m.flex_bending.shape}) smaller than nflexbending ({m.nflexbending})"]
+    return [f"invalid flex_bending shape ({m.flex_bending.shape}); expected 1D of length >= {max(1, m.nflexbending)}"]
   if m.flex_rodhinge_map.ndim != 1 or m.flex_rodhinge_map.shape[0] < m.nflexrodhinge:
-    return [
-      f"1D rods with flex_rodhinge_map array size ({m.flex_rodhinge_map.shape}) smaller than nflexrodhinge ({m.nflexrodhinge})"
-    ]
+    return [f"invalid flex_rodhinge_map shape ({m.flex_rodhinge_map.shape}); expected 1D of length >= {m.nflexrodhinge}"]
   key = flex.cache_key(m, _BENDING_SURVEY_SCALARS, _BENDING_SURVEY_ARRAYS)
   cached = _BENDING_CACHE.get(key)
   if cached is not None and flex.refs_match(m, _BENDING_SURVEY_ARRAYS, cached[0]):
